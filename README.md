@@ -125,10 +125,10 @@ not establish live fill behavior, fees, MPPM, or a profitable backtest.
 
 ## Offline sandbox
 
-Root `main.py` and unchanged `main.ts` are receipt copiers, not trading bots.
-They copy `PREDICTED.json` byte-for-byte from `MAKEFUN_BOT_DIR` (default `/bot`)
+Root `main.py` is the sole sandbox entrypoint: a receipt copier, not a trading bot.
+It copies `PREDICTED.json` byte-for-byte from `MAKEFUN_BOT_DIR` (default `/bot`)
 to `MAKEFUN_OUTPUT_DIR` (default `/output`), creating the output directory.
-They do not import the live bot, use a key, parse the receipt, or use the network.
+It does not import the live bot, use a key, parse the receipt, or use the network.
 `PREDICTED.json`, `LICENSE`, `.makefun/owner.json` and `python/bind.py` remain intact.
 The Node live starter is unchanged; the strategy described here is Python-only.
 

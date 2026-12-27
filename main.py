@@ -1,6 +1,7 @@
 """Offline sandbox: deliver the existing bind receipt without interpreting it.
 
 This entrypoint does not import the live bot, use a key, or access the network.
+The receipt is copied as raw bytes; its JSON content is never parsed or rewritten.
 """
 
 from __future__ import annotations
