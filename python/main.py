@@ -33,6 +33,22 @@ TARGET_FILLS = 12
 MAX_FLOOR_ATTEMPTS = 24
 MAX_SPREAD = 0.015
 MAX_REL_SPREAD = 0.05
+PREDICTION_FEE_RATE = 0.05
+CARRY_MIN_ASK = 0.940
+CARRY_MAX_ASK = 0.999
+CARRY_MIN_BID = 0.920
+CARRY_MIN_NET_YIELD = 0.0008
+CARRY_MIN_VOLUME = 5000.0
+CARRY_MAX_REL_SPREAD = 0.02
+CARRY_TIER1_CAP = 0.10
+CARRY_TIER2_CAP = 0.05
+CARRY_TIER3_CAP = 0.02
+CARRY_TOTAL_CAP = 0.80
+CARRY_TAIL_BUDGET = 0.006
+CARRY_MIN_ORDER_USD = 50.0
+CARRY_CRASH_DROP = 0.025
+CARRY_RES_BUFFER_BEFORE_END = 6 * 3600
+CARRY_MIN_TIME_TO_END = 1800
 GAMMA = "https://gamma-api.polymarket.com"
 CLOB = "https://clob.polymarket.com"
 DATA = "https://data-api.polymarket.com"
@@ -236,6 +252,37 @@ def liquid(book: Book, *, entry: bool = True) -> bool:
             and (not entry or 0.10 <= book.mid <= 0.90))
 
 
+def prediction_fee_per_share(price: float) -> float:
+    return PREDICTION_FEE_RATE * price * (1.0 - price) if 0.0 < price < 1.0 else 0.0
+
+
+def carry_net_yield(ask: float) -> float:
+    fee = prediction_fee_per_share(ask)
+    cost = ask + fee
+    return (1.0 - cost) / cost if 0.0 < cost < 1.0 else -1.0
+
+
+def carry_tier_cap(ask: float) -> float:
+    return (CARRY_TIER1_CAP if ask >= 0.996 else
+            CARRY_TIER2_CAP if ask >= 0.985 else
+            CARRY_TIER3_CAP if ask >= CARRY_MIN_ASK else 0.0)
+
+
+def carry_eligible(contract: Contract, book: Book, now: float) -> bool:
+    return (now + CARRY_MIN_TIME_TO_END < contract.ends_at <= RACE_END - CARRY_RES_BUFFER_BEFORE_END
+            and contract.volume >= CARRY_MIN_VOLUME
+            and CARRY_MIN_ASK <= book.ask <= CARRY_MAX_ASK and book.bid >= CARRY_MIN_BID
+            and book.spread <= MAX_SPREAD + 1e-9
+            and book.spread / book.mid <= CARRY_MAX_REL_SPREAD
+            and book.ask_qty * book.ask >= CARRY_MIN_ORDER_USD
+            and carry_net_yield(book.ask) >= CARRY_MIN_NET_YIELD)
+
+
+def carry_falling(points: list[list[float]], book: Book, now: float) -> bool:
+    recent = [p for t, p in points if now - 21600 <= t <= now]
+    return bool(recent) and book.mid < max(recent) - CARRY_CRASH_DROP
+
+
 def history_points(doc: dict, now: float) -> list[list[float]]:
     points: dict[int, list[float]] = {}
     for row in doc.get("history", doc.get("data", [])):
@@ -286,9 +333,10 @@ def compute_signal(points: list[list[float]], book: Book, now: float) -> Signal:
     sigma = max(0.005, statistics.pstdev(prices))
     delta = book.mid - mean
     z = delta / sigma
-    hurdle = max(0.015, 2 * (book.spread + 2 * book.tick), 1.5 * sigma)
-    return Signal(True, -0.08 <= delta <= -hurdle,
-                  book.mid >= mean - 0.25 * sigma, z, mean)
+    rt_fee = 2.0 * prediction_fee_per_share(book.mid)
+    hurdle = max(0.015, 2 * (book.spread + 2 * book.tick) + 1.25 * rt_fee, 1.8 * sigma)
+    return Signal(True, -0.09 <= delta <= -hurdle,
+                  book.mid - prediction_fee_per_share(book.mid) >= mean - 0.15 * sigma, z, mean)
 
 
 def instrument_ok(item: dict) -> bool:
@@ -305,11 +353,13 @@ def instrument_ok(item: dict) -> bool:
 
 def select_contracts(contracts: dict[str, Contract], instruments: dict[str, dict],
                      books: dict[str, Book]) -> list[str]:
-    candidates = [c for s, c in contracts.items() if s.endswith("_YES.POLYMARKET")
-                  and s in instruments and instrument_ok(instruments[s])
+    candidates = [c for s, c in contracts.items()
+                  if s in instruments and instrument_ok(instruments[s])
                   and c.ends_at > RACE_END + 3600 and c.volume >= 1000
                   and c.token in books and liquid(books[c.token])]
-    candidates.sort(key=lambda c: (books[c.token].spread / books[c.token].mid, -c.volume))
+    candidates.sort(key=lambda c: ((books[c.token].spread +
+                                   2 * prediction_fee_per_share(books[c.token].mid)) / books[c.token].mid,
+                                  -c.volume))
     chosen: list[str] = []
     events: set[str] = set()
     for c in candidates:
@@ -317,6 +367,24 @@ def select_contracts(contracts: dict[str, Contract], instruments: dict[str, dict
             chosen.append(c.symbol)
             events.add(c.event)
         if len(chosen) == 8:
+            break
+    return chosen
+
+
+def select_carry_contracts(contracts: dict[str, Contract], instruments: dict[str, dict],
+                           books: dict[str, Book], now: float) -> list[str]:
+    candidates = [c for s, c in contracts.items()
+                  if s in instruments and instrument_ok(instruments[s])
+                  and c.token in books and carry_eligible(c, books[c.token], now)]
+    candidates.sort(key=lambda c: (-carry_net_yield(books[c.token].ask) /
+                                   (0.002 + (1.0 - books[c.token].ask)), -c.volume))
+    chosen: list[str] = []
+    events: set[str] = set()
+    for c in candidates:
+        if c.event not in events:
+            chosen.append(c.symbol)
+            events.add(c.event)
+        if len(chosen) == 16:
             break
     return chosen
 
@@ -337,6 +405,7 @@ def size_order(instrument: dict, book: Book, side: str, budget: float,
     crossed = touch + Decimal(str(book.tick)) * (1 if side == "buy" else -1)
     if not tick.is_finite() or tick <= 0:
         return None
+    crossed = min(crossed, Decimal("1") - tick) if side == "buy" else max(crossed, tick)
     price = (crossed / tick).to_integral_value(rounding=rounding) * tick
     if not 0 < price < 1:
         return None
@@ -405,6 +474,7 @@ class Bot:
     contracts: dict[str, Contract] = field(default_factory=dict)
     instruments: dict[str, dict] = field(default_factory=dict)
     picks: list[str] = field(default_factory=list)
+    carry_picks: list[str] = field(default_factory=list)
     next_discovery: float = 0
     history_retry: dict[str, float] = field(default_factory=dict)
 
@@ -443,24 +513,23 @@ class Bot:
         rows = self.api.pages("/v1/instruments?asset_class=prediction&resolution_status=open&limit=500",
                               instruments=True)
         instruments = {i["symbol"]: i for i in rows if instrument_ok(i)}
-        contracts = find_contracts(list(dict.fromkeys([*instruments, *held])))
+        contracts = find_contracts(list(dict.fromkeys([*instruments, *held, *self.symbols])))
         cached = self.data.setdefault("contracts", {})
         for symbol in held:
             if symbol not in contracts and symbol in cached:
                 contracts[symbol] = Contract(**cached[symbol])
         cached.update({s: asdict(c) for s, c in contracts.items()})
-        # Limit public book fan-out to 60 high-volume, late-ending YES contracts, plus held/explicit.
+        # Both binary sides and expiry engines share the top-volume public fan-out.
         candidates = sorted((c for c in contracts.values()
-                             if c.symbol in instruments and c.ends_at > RACE_END + 3600
-                             and c.volume >= 1000 and c.symbol.endswith("_YES.POLYMARKET")),
-                            key=lambda c: -c.volume)[:60]
+                             if c.symbol in instruments), key=lambda c: -c.volume)[:120]
         tokens = [c.token for c in candidates]
         tokens += [contracts[s].token for s in [*held, *self.symbols] if s in contracts]
         books = fetch_books(tokens)
         self.picks = select_contracts(contracts, instruments, books)
+        self.carry_picks = select_carry_contracts(contracts, instruments, books, time.time())
         self.contracts, self.instruments = contracts, instruments
-        self.next_discovery = time.time() + (900 if self.picks or self.symbols else 60)
-        log("discovery", matched=len(contracts), selected=len(self.picks))
+        self.next_discovery = time.time() + (900 if self.picks or self.carry_picks or self.symbols else 60)
+        log("discovery", matched=len(contracts), selected=len(self.picks), carry_selected=len(self.carry_picks))
 
     def update_history(self, symbol: str, book: Book, now: float) -> list[list[float]]:
         histories = self.data.setdefault("history", {})
@@ -472,9 +541,96 @@ class Bot:
                     {"t": t, "p": p} for t, p in [*fetch_history(self.contracts[symbol].token), *points]]}, now)
             except Exception as exc:
                 log("history_unavailable", symbol=symbol, error=type(exc).__name__)
+        # MR keeps one close per bucket; carry must not forget an earlier intrabucket high.
+        highs = self.data.setdefault("carry_highs", {})
+        observations: dict[float, float] = {}
+        for t, p in [*highs.get(symbol, []), *points, [now, book.mid]]:
+            if now - 21600 <= t <= now and 0 < p < 1:
+                observations[t] = max(observations[t], p) if t in observations else p
+        highs[symbol] = [[t, p] for t, p in sorted(observations.items())]
         points = history_points({"history": [{"t": t, "p": p} for t, p in [*points, [now, book.mid]]]}, now)
         histories[symbol] = points[-96:]
         return points
+
+    def carry_points(self, symbol: str) -> list[list[float]]:
+        return [*self.data.get("history", {}).get(symbol, []),
+                *self.data.get("carry_highs", {}).get(symbol, [])]
+
+    def exit_due(self, symbol: str, pos: dict, c: Contract, book: Book, sig: Signal, now: float) -> bool:
+        if number(pos.get("qty")) <= 0:
+            return False
+        cost = number(pos.get("avg_cost"))
+        engine = self.data.get("pos_engine", {}).get(symbol)
+        if engine == "carry":
+            return cost > 0 and (book.bid <= cost - max(0.03, 0.50 * (1.0 - cost))
+                                 or (cost >= 0.985 and book.bid < 0.92))
+        actual_opened = timestamp(pos.get("opened_at"))
+        floor_open = self.data.get("floor_positions", {}).get(symbol)
+        if engine == "floor":
+            # A delayed fill is still this floor trade, not an unrelated later MR holding.
+            floor_open = actual_opened or (floor_open if floor_open is not None else now)
+            self.data.setdefault("floor_positions", {})[symbol] = floor_open
+        elif floor_open is not None and actual_opened > floor_open + 120:
+            self.data["floor_positions"].pop(symbol)
+            floor_open = None
+        return (sig.exit or now - (actual_opened or now) >= 86400
+                or (cost > 0 and book.bid < cost - max(0.04, cost * 0.12))
+                or c.ends_at <= RACE_END + 3600
+                or (floor_open is not None and now - floor_open >= 1800))
+
+    def buy_budget(self, symbol: str, engine: str, positions: dict[str, dict],
+                   values: dict[str, float], books: dict[str, Book],
+                   equity: float, cash: float, now: float) -> float:
+        """Shared initial-send/replay limits; carry does not consume the MR allocation."""
+        c = self.contracts[symbol]
+        book = books[c.token]
+        labels = self.data.get("pos_engine", {})
+        # One binary outcome per event, including across engines. Same-symbol top-ups are allowed.
+        if any(s != symbol and self.contracts[s].event == c.event for s in positions):
+            return 0.0
+        current_val = values.get(symbol, 0.0)
+        if engine == "carry":
+            if (not carry_eligible(c, book, now)
+                    or carry_falling(self.carry_points(symbol), book, now)
+                    or (symbol in positions and labels.get(symbol) != "carry")):
+                return 0.0
+            carry_values = {s: v for s, v in values.items() if labels.get(s) == "carry"}
+            tail_used = 0.0
+            for s, value in carry_values.items():
+                b = books.get(self.contracts[s].token)
+                cost = number(positions[s].get("avg_cost"), b.ask if b else 0.0)
+                tail_used += (value / equity) * max(0.001, 1.0 - cost)
+            tail_rem = CARRY_TAIL_BUDGET - tail_used
+            if tail_rem <= 1e-6:
+                return 0.0
+            target_w = min(carry_tier_cap(book.ask), tail_rem / max(0.001, 1.0 - book.ask))
+            budget = min(equity * target_w - current_val,
+                         equity * CARRY_TOTAL_CAP - sum(carry_values.values()),
+                         cash * 0.95, equity * 0.249)
+            return budget if budget >= CARRY_MIN_ORDER_USD else 0.0
+        if symbol in positions and labels.get(symbol) == "carry":
+            return 0.0  # Never relabel a resolution hold as a short-horizon trade.
+        mr_values = {s: v for s, v in values.items() if labels.get(s) != "carry"}
+        if symbol not in mr_values and len(mr_values) >= 2:
+            return 0.0
+        near_floor = engine == "floor" and book.ask >= 0.99 and carry_eligible(c, book, now)
+        if near_floor:
+            if carry_falling(self.carry_points(symbol), book, now):
+                return 0.0
+        elif not (liquid(book) and c.ends_at > RACE_END + 3600 and c.volume >= 1000):
+            return 0.0
+        event_value = sum(v for s, v in values.items() if self.contracts[s].event == c.event)
+        budget = min(equity * self.max_pos_frac - current_val,
+                     equity * 0.30 - sum(mr_values.values()),
+                     equity * 0.06 - event_value, cash * 0.95, equity * 0.249)
+        if engine == "floor":
+            if (symbol in positions or any(s != symbol for s in self.data.get("floor_positions", {}))
+                    or any(labels.get(s) == "floor" for s in positions)
+                    or len(self.data.get("fill_ids", [])) >= TARGET_FILLS):
+                return 0.0
+            budget = min(budget, equity * 0.0025,
+                         equity * 0.04 - number(self.data.get("floor_spent")))
+        return max(0.0, budget)
 
     def reconcile_pending(self) -> bool:
         pending = self.data.get("pending")
@@ -554,8 +710,14 @@ class Bot:
             return False
         held = next((p for p in positions if p["symbol"] == symbol), {})
         if payload["side"] == "sell":
-            return (held.get("asset_class") == "prediction"
-                    and Decimal(str(held.get("qty", "0"))) >= qty)
+            if held.get("asset_class") != "prediction" or Decimal(str(held.get("qty", "0"))) < qty:
+                return False
+            c = self.contracts.get(symbol)
+            if not c and symbol in self.data.get("contracts", {}):
+                c = Contract(**self.data["contracts"][symbol])
+            b = fetch_books([c.token]).get(c.token) if c else None
+            return (b is not None and -30 <= now - b.observed <= 300 and liquid(b, entry=False)
+                    and float(price) <= b.bid and float(qty) <= b.bid_qty * 0.10)
         if (payload["side"] != "buy" or account.get("at_cost") or self.data.get("outside_fills", 0)
                 or equity < 0.98 * number(self.data.get("peak_equity"), equity)
                 or any(o.get("asset_class") == "prediction" for o in orders)):
@@ -570,21 +732,48 @@ class Bot:
         candidate = contracts[symbol]
         books = fetch_books([contracts[s].token for s in [symbol, *(p["symbol"] for p in positions)]])
         book = books.get(candidate.token)
-        if (not book or not liquid(book) or candidate.ends_at <= RACE_END + 3600
+        if (not book or not -30 <= now - book.observed <= 300
                 or float(price) < book.ask or float(qty) > book.ask_qty * 0.10):
             return False
         values: dict[str, float] = {}
-        event_value = 0.0
         for p in positions:
             c = contracts[p["symbol"]]
             b = books.get(c.token)
             value = number(p["qty"]) * max(number(p.get("avg_cost")), number(p.get("mark_price")), b.mid if b else 1.0)
             values[p["symbol"]] = value
-            if c.event == candidate.event:
-                event_value += value
         cash = min(number(account.get("cash")), number(account.get("buying_power")))
-        limit = min(cash * 0.95, equity * self.max_pos_frac - values.get(symbol, 0),
-                    equity * 0.30 - sum(values.values()), equity * 0.06 - event_value)
+        # Cached contracts cover restart recovery before discovery has run.
+        self.contracts.update(contracts)
+        engine = {"carry": "carry", "participation": "floor"}.get(pending["reason"], "mr")
+        if engine == "carry" and (not CARRY_MIN_ASK <= float(price) <= CARRY_MAX_ASK
+                                  or carry_net_yield(float(price)) < CARRY_MIN_NET_YIELD):
+            return False
+        sig = compute_signal(self.data.get("history", {}).get(symbol, []), book, now)
+        if engine == "mr" and not sig.buy:
+            return False
+        if engine == "floor" and not (book.ask >= 0.99 and carry_eligible(candidate, book, now)):
+            if not (sig.ready and sig.z <= 0.5 and book.mid >= sig.mean - 0.08):
+                return False
+        # Absent pending buys cannot jump ahead of a held position's freshly actionable exit.
+        for p in positions:
+            c = contracts[p["symbol"]]
+            b = books.get(c.token)
+            if b and -30 <= now - b.observed <= 300 and liquid(b, entry=False):
+                held_sig = compute_signal(self.data.get("history", {}).get(p["symbol"], []), b, now)
+                if self.exit_due(p["symbol"], p, c, b, held_sig, now):
+                    return False
+        # Participation spend is reserved before transmission; do not charge this same intent twice.
+        reserved = number(self.data.get("floor_spent"))
+        if engine == "floor":
+            self.data["floor_spent"] = max(0.0, reserved - notional)
+        try:
+            limit = self.buy_budget(symbol, engine, {p["symbol"]: p for p in positions},
+                                    values, books, equity, cash, now)
+        finally:
+            if engine == "floor":
+                self.data["floor_spent"] = reserved
+        if engine == "carry" and notional < CARRY_MIN_ORDER_USD:
+            return False
         return notional <= limit + 1e-9
 
     def clean_orders(self, now: float) -> list[dict]:
@@ -619,6 +808,9 @@ class Bot:
         self.data["pending"] = {"payload": payload, "reason": reason, "created": now,
                                 "attempted": False}
         self.data.setdefault("last_order", {})[symbol] = now
+        if payload["side"] == "buy":
+            self.data.setdefault("pos_engine", {})[symbol] = {
+                "carry": "carry", "participation": "floor"}.get(reason, "mr")
         if reason == "participation":
             self.data["floor_attempts"] = int(self.data.get("floor_attempts", 0)) + 1
             self.data["last_floor"] = now
@@ -654,23 +846,24 @@ class Bot:
         held = [s for s, p in positions.items() if number(p.get("qty")) > 0 and SYMBOL_RE.fullmatch(s)]
         if now >= self.next_discovery:
             self.discover(held)
-        symbols = list(dict.fromkeys([*held, *(self.symbols or self.picks)]))
+        mr_symbols = self.symbols or self.picks
+        carry_symbols = list(dict.fromkeys([*self.carry_picks, *self.symbols]))
+        symbols = list(dict.fromkeys([*held, *carry_symbols, *mr_symbols]))
         books = fetch_books([self.contracts[s].token for s in symbols if s in self.contracts])
         # Reserve at the greater of cost/mark/mid. Missing books reserve full payout.
-        exposure = 0.0
         values: dict[str, float] = {}
-        event_values: dict[str, float] = {}
         for s, p in positions.items():
             c = self.contracts.get(s)
             b = books.get(c.token) if c else None
             value = abs(number(p["qty"])) * max(number(p.get("avg_cost")), number(p.get("mark_price")), b.mid if b else 1.0)
             values[s] = value
-            exposure += value
-            if c:
-                event_values[c.event] = event_values.get(c.event, 0) + value
-            else:
+            if not c:
                 paused = True  # Unknown event attribution must not evade the event cap.
         open_symbols = {o["symbol"] for o in orders}
+        engines = self.data.setdefault("pos_engine", {})
+        for symbol in list(engines):
+            if symbol not in positions and symbol not in open_symbols:
+                engines.pop(symbol)
         for symbol in list(self.data.get("floor_positions", {})):
             if symbol not in positions and symbol not in open_symbols:
                 self.data["floor_positions"].pop(symbol)
@@ -679,56 +872,77 @@ class Bot:
         floor_due = (fills < TARGET_FILLS and now - self.data.setdefault("started", now) >= 900
                      and now - number(self.data.get("last_floor")) >= 1800
                      and int(self.data.get("floor_attempts", 0)) < MAX_FLOOR_ATTEMPTS)
+        contexts: dict[str, tuple[Contract, dict, Book, Signal]] = {}
+        # Complete the exit pass before considering ANY new risk, regardless of symbol order.
         for symbol in symbols:
             try:
                 c, instrument = self.contracts.get(symbol), self.instruments.get(symbol)
                 if not c or not instrument or not instrument_ok(instrument) or symbol in open_symbols:
                     continue
                 book = books.get(c.token)
-                if not book or now - book.observed > 300 or not liquid(book, entry=False):
+                if not book or not -30 <= now - book.observed <= 300 or not liquid(book, entry=False):
                     continue
                 points = self.update_history(symbol, book, now)
                 sig = compute_signal(points, book, now)
+                contexts[symbol] = (c, instrument, book, sig)
                 pos = positions.get(symbol, {})
-                qty = number(pos.get("qty"))
-                cost = number(pos.get("avg_cost"))
-                actual_opened = timestamp(pos.get("opened_at"))
-                opened = actual_opened or now
-                floor_open = self.data.get("floor_positions", {}).get(symbol)
-                if floor_open is not None and actual_opened > floor_open + 120:
-                    self.data["floor_positions"].pop(symbol)
-                    floor_open = None
-                exit_position = (qty > 0 and (sig.exit or now - opened >= 86400
-                                 or (cost > 0 and book.bid < cost - max(0.04, cost * 0.12))
-                                 or c.ends_at <= RACE_END + 3600
-                                 or (floor_open is not None and now - floor_open >= 1800)))
+                exit_position = self.exit_due(symbol, pos, c, book, sig, now)
                 if now - number(self.data.get("last_order", {}).get(symbol)) < 600:
                     continue
-                payload = None
-                reason = "mean_reversion"
                 if exit_position:
                     payload = size_order(instrument, book, "sell", equity * 0.249, str(pos["qty"]))
-                elif (not paused and not any_prediction_open and sig.ready and liquid(book)
-                      and c.ends_at > RACE_END + 3600 and c.volume >= 1000):
-                    participation = (floor_due and qty == 0 and sig.z <= 0.5
-                                     and book.mid >= sig.mean - 0.08)
-                    if sig.buy or participation:
-                        budget = min(equity * self.max_pos_frac - values.get(symbol, 0),
-                                     equity * 0.30 - exposure,
-                                     equity * 0.06 - event_values.get(c.event, 0), cash * 0.95,
-                                     equity * 0.249)
-                        if participation and not sig.buy:
-                            reason = "participation"
-                            budget = min(budget, equity * 0.0025,
-                                         equity * 0.04 - number(self.data.get("floor_spent")))
-                        payload = size_order(instrument, book, "buy", budget)
-                if payload:
-                    self.submit(payload, reason, now)
-                    return "order_attempt"  # One order per snapshot; never spend expected sale proceeds.
+                    if payload:
+                        self.submit(payload, "mean_reversion", now)
+                        return "order_attempt"
             except Exception as exc:
                 log("symbol_error", symbol=symbol, error=type(exc).__name__)
                 if self.data.get("pending"):
                     return "pending_order"  # Unknown network outcome must block every new order.
+
+        def enter(symbol: str, engine: str) -> bool:
+            if symbol not in contexts or now - number(self.data.get("last_order", {}).get(symbol)) < 600:
+                return False
+            _, instrument, book, _ = contexts[symbol]
+            budget = self.buy_budget(symbol, engine, positions, values, books, equity, cash, now)
+            payload = size_order(instrument, book, "buy", budget)
+            if not payload:
+                return False
+            price = float(payload["limit_price"])
+            if engine == "carry" and (float(payload["qty"]) * price < CARRY_MIN_ORDER_USD
+                                      or not CARRY_MIN_ASK <= price <= CARRY_MAX_ASK
+                                      or carry_net_yield(price) < CARRY_MIN_NET_YIELD):
+                return False
+            reason = {"carry": "carry", "floor": "participation"}.get(engine, "mean_reversion")
+            try:
+                self.submit(payload, reason, now)
+            except Exception as exc:
+                log("symbol_error", symbol=symbol, error=type(exc).__name__)
+                # A durable intent (including a timeout) always ends this snapshot's entry pass.
+                return bool(self.data.get("pending"))
+            return True
+
+        if not paused and not any_prediction_open:
+            # A: hold diversified near-certainty outcomes to fee-free cash resolution.
+            for symbol in carry_symbols:
+                if enter(symbol, "carry"):
+                    return "carry_buy"
+            # B: at most two independent short-horizon MR/floor holdings, separate from carry.
+            for symbol in mr_symbols:
+                if symbol in contexts and contexts[symbol][3].buy and enter(symbol, "mr"):
+                    return "order_attempt"
+            # Floor is a fallback, never a reason to churn the higher-fee book first.
+            if floor_due and not self.data.get("floor_positions") and not any(
+                    engines.get(s) == "floor" for s in positions):
+                cheap = [s for s in carry_symbols if s in contexts and s not in positions
+                         and contexts[s][2].ask >= 0.99
+                         and carry_eligible(contexts[s][0], contexts[s][2], now)]
+                fallback = [s for s in mr_symbols if s in contexts and s not in positions
+                            and contexts[s][3].ready and contexts[s][3].z <= 0.5
+                            and contexts[s][2].mid >= contexts[s][3].mean - 0.08]
+                fee_cost = lambda s: prediction_fee_per_share(contexts[s][2].ask) / contexts[s][2].ask
+                for symbol in [*sorted(cheap, key=fee_cost), *sorted(fallback, key=fee_cost)]:
+                    if enter(symbol, "floor"):
+                        return "order_attempt"
         self.store.save()
         return "risk_paused" if paused else "hold"
 
