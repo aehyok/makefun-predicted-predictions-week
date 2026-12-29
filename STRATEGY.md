@@ -27,13 +27,13 @@ near-expiry and late-ending groups, plus held and explicitly requested symbols.
 
 ## Engine 1: fee-aware resolution carry
 
-Select up to 16 contracts, one per event. Existing same-symbol carry top-ups
+Select up to 28 contracts, one per event. Existing same-symbol carry top-ups
 remain allowed; do not interpret the event rule as permission to add the other
 side of the same event.
 
 ### Entry gates
 
-- `0.940 <= ask <= 0.999`, `bid >= 0.920`.
+- `0.960 <= ask <= 0.999`, `bid >= 0.920`.
 - `spread <= 0.015` and `spread <= 0.02 * mid`.
 - Public 24-hour volume >= $5,000; displayed ask notional >= $50.
 - Actual sized order notional >= $50 after depth, quantity rounding and caps.
@@ -41,7 +41,10 @@ side of the same event.
 - `now + 1800 seconds < ends <= RACE_END - 6 hours`; the last eligible
   scheduled end is `2027-01-02T17:47:00Z`.
 - Skip if `mid < max_mid_over_last_6h - 0.025`. Use real observations for
-  this fall filter; preserve intrabucket highs separately from MR bucket closes.
+  this fall filter. Also require the observed 12-hour price range <= 0.030 and
+  its minimum >= current midpoint - 0.030. Preserve intrabucket highs and dips
+  for 12 hours separately from MR bucket closes; apply both gates to carry
+  entries and near-certainty floor probes, including pending-buy replays.
   Do not synthesize history. Recheck price range and yield at the final executable
   limit too, so tick crossing cannot erase the required carry yield.
 
@@ -52,10 +55,10 @@ Per-symbol equity caps, evaluated at the entry ask:
 | Ask range | Cap |
 | --- | --- |
 | 0.996–0.999 | 10% |
-| 0.985–<0.996 | 5% |
-| 0.940–<0.985 | 2% |
+| 0.985–<0.996 | 7% |
+| 0.960–<0.985 | 2.5% |
 
-Aggregate carry exposure <= 95% of equity. With weights expressed as equity
+Aggregate carry exposure <= 99% of equity. With weights expressed as equity
 fractions, enforce:
 
 ```text
@@ -63,7 +66,7 @@ tail_used = sum(carry_weight * max(0.001, 1 - avg_cost))
 tail_remaining = 0.006 - tail_used
 target_weight = min(tier_cap, tail_remaining / max(0.001, 1 - ask))
 add_budget = min(equity * target_weight - current_symbol_value,
-                 equity * 0.95 - carry_exposure, cash * 0.95, equity * 0.249)
+                 equity * 0.99 - carry_exposure, cash * 0.95, equity * 0.249)
 ```
 
 Every add also respects tier headroom, total carry headroom, available cash,
@@ -82,6 +85,11 @@ cost >= 0.985 and bid < 0.92
 There is no 24-hour age exit or scheduled-end exit for carry. Stops depend on
 an executable book and instrument eligibility; scheduled dates cannot rule out
 early resolution, delay, adverse news or a near-certainty contract losing.
+Tag stop sells `carry_stop` and persist the event ID and stop timestamp in
+`stopped_carry_events` with the intent, before any POST. No carry re-entry or
+top-up on any symbol of that event for the remaining race, even after recovery.
+The block survives restarts, partial fills, refusals and reconciliation; it is
+not cleared when the position closes. Carry sell retries remain permitted.
 
 ## Engine 2: fee-aware mean reversion
 
@@ -160,8 +168,9 @@ A small account or illiquid feed can miss the gate; qualification is not guarant
 
 ## Attribution and recovery
 
-Persist all IDs, engine labels, counters, histories and pending intent outside the repo, with
-an exclusive lock, atomic replace and fsync. Every order carries
+Persist all IDs, engine labels, stopped carry events, counters, histories and
+pending intent outside the repo, with an exclusive lock, atomic replace and fsync.
+Every order carries
 `mf1.<RACE_COMMIT8>.<n>`; persist n before submission and advance it even through
 clock rollback. Bind state to the paper account, API base and race. Reconcile an
 uncertain POST by exact client ID; replay only the identical body within 120

@@ -34,20 +34,23 @@ MAX_FLOOR_ATTEMPTS = 24
 MAX_SPREAD = 0.015
 MAX_REL_SPREAD = 0.05
 PREDICTION_FEE_RATE = 0.05
-CARRY_MIN_ASK = 0.940
+CARRY_MIN_ASK = 0.960
 CARRY_MAX_ASK = 0.999
 CARRY_MIN_BID = 0.920
 CARRY_MIN_NET_YIELD = 0.0008
 CARRY_MIN_VOLUME = 5000.0
 CARRY_MAX_REL_SPREAD = 0.02
 CARRY_TIER1_CAP = 0.10
-CARRY_TIER2_CAP = 0.05
-CARRY_TIER3_CAP = 0.02
-CARRY_TOTAL_CAP = 0.95
+CARRY_TIER2_CAP = 0.07
+CARRY_TIER3_CAP = 0.025
+CARRY_TOTAL_CAP = 0.99
 CARRY_TAIL_BUDGET = 0.006
 CARRY_STOP_MULT = 0.80
 CARRY_MIN_ORDER_USD = 50.0
 CARRY_CRASH_DROP = 0.025
+CARRY_STABILITY_SEC = 12 * 3600
+CARRY_MAX_12H_RANGE = 0.030
+CARRY_MAX_PICKS = 28
 CARRY_RES_BUFFER_BEFORE_END = 6 * 3600
 CARRY_MIN_TIME_TO_END = 1800
 GAMMA = "https://gamma-api.polymarket.com"
@@ -280,8 +283,14 @@ def carry_eligible(contract: Contract, book: Book, now: float) -> bool:
 
 
 def carry_falling(points: list[list[float]], book: Book, now: float) -> bool:
-    recent = [p for t, p in points if now - 21600 <= t <= now]
-    return bool(recent) and book.mid < max(recent) - CARRY_CRASH_DROP
+    recent6 = [p for t, p in points if now - 21600 <= t <= now]
+    if recent6 and book.mid < max(recent6) - CARRY_CRASH_DROP:
+        return True
+    recent12 = [p for t, p in points if now - CARRY_STABILITY_SEC <= t <= now]
+    if recent12 and ((max(recent12) - min(recent12)) > CARRY_MAX_12H_RANGE
+                     or min(recent12) < book.mid - CARRY_MAX_12H_RANGE):
+        return True
+    return False
 
 
 def history_points(doc: dict, now: float) -> list[list[float]]:
@@ -385,7 +394,7 @@ def select_carry_contracts(contracts: dict[str, Contract], instruments: dict[str
         if c.event not in events:
             chosen.append(c.symbol)
             events.add(c.event)
-        if len(chosen) == 16:
+        if len(chosen) == CARRY_MAX_PICKS:
             break
     return chosen
 
@@ -542,11 +551,12 @@ class Bot:
                     {"t": t, "p": p} for t, p in [*fetch_history(self.contracts[symbol].token), *points]]}, now)
             except Exception as exc:
                 log("history_unavailable", symbol=symbol, error=type(exc).__name__)
-        # MR keeps one close per bucket; carry must not forget an earlier intrabucket high.
+        # MR keeps bucket closes; retain carry highs and dips for the full 12-hour gate.
+        # Keep the existing state key so observations survive upgrades and restarts.
         highs = self.data.setdefault("carry_highs", {})
         observations: dict[float, float] = {}
         for t, p in [*highs.get(symbol, []), *points, [now, book.mid]]:
-            if now - 21600 <= t <= now and 0 < p < 1:
+            if now - CARRY_STABILITY_SEC <= t <= now and 0 < p < 1:
                 observations[t] = max(observations[t], p) if t in observations else p
         highs[symbol] = [[t, p] for t, p in sorted(observations.items())]
         points = history_points({"history": [{"t": t, "p": p} for t, p in [*points, [now, book.mid]]]}, now)
@@ -591,7 +601,8 @@ class Bot:
             return 0.0
         current_val = values.get(symbol, 0.0)
         if engine == "carry":
-            if (not carry_eligible(c, book, now)
+            if (c.event in self.data.get("stopped_carry_events", {})
+                    or not carry_eligible(c, book, now)
                     or carry_falling(self.carry_points(symbol), book, now)
                     or (symbol in positions and labels.get(symbol) != "carry")):
                 return 0.0
@@ -812,6 +823,9 @@ class Bot:
         if payload["side"] == "buy":
             self.data.setdefault("pos_engine", {})[symbol] = {
                 "carry": "carry", "participation": "floor"}.get(reason, "mr")
+        if payload["side"] == "sell" and reason == "carry_stop" and symbol in self.contracts:
+            # Persist with the intent before any POST; retries/refusals never clear this block.
+            self.data.setdefault("stopped_carry_events", {})[self.contracts[symbol].event] = now
         if reason == "participation":
             self.data["floor_attempts"] = int(self.data.get("floor_attempts", 0)) + 1
             self.data["last_floor"] = now
@@ -893,7 +907,8 @@ class Bot:
                 if exit_position:
                     payload = size_order(instrument, book, "sell", equity * 0.249, str(pos["qty"]))
                     if payload:
-                        self.submit(payload, "mean_reversion", now)
+                        reason = "carry_stop" if engines.get(symbol) == "carry" else "mean_reversion"
+                        self.submit(payload, reason, now)
                         return "order_attempt"
             except Exception as exc:
                 log("symbol_error", symbol=symbol, error=type(exc).__name__)

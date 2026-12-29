@@ -170,7 +170,7 @@ class PureTests(unittest.TestCase):
         expected = Decimal("377.61") * Decimal("0.294") * Decimal("0.706") * Decimal("0.05")
         self.assertEqual(expected, Decimal("3.918912102"))
         self.assertAlmostEqual(377.61 * bot.prediction_fee_per_share(0.294), float(expected), places=12)
-        for p in (0.001, 0.294, 0.5, 0.940, 0.985, 0.996, 0.999):
+        for p in (0.001, 0.294, 0.5, 0.960, 0.985, 0.996, 0.999):
             with self.subTest(p=p):
                 d = Decimal(str(p))
                 cost = d + Decimal("0.05") * d * (1 - d)
@@ -178,8 +178,9 @@ class PureTests(unittest.TestCase):
         for p in (-1.0, 0.0, 1.0, 2.0):
             self.assertEqual(bot.prediction_fee_per_share(p), 0.0)
             self.assertEqual(bot.carry_net_yield(p), -1.0)
-        self.assertEqual([bot.carry_tier_cap(p) for p in (0.939, 0.940, 0.984, 0.985, 0.995, 0.996, 0.999)],
-                         [0.0, 0.02, 0.02, 0.05, 0.05, 0.10, 0.10])
+        self.assertEqual(bot.CARRY_MIN_ASK, 0.960)
+        self.assertEqual([bot.carry_tier_cap(p) for p in (0.940, 0.959, 0.960, 0.984, 0.985, 0.995, 0.996, 0.999)],
+                         [0.0, 0.0, 0.025, 0.025, 0.07, 0.07, 0.10, 0.10])
 
     def test_boundary_clamping_both_sides_preserves_budget_and_odd_lots(self):
         buy = bot.size_order(INSTRUMENT, CARRY_BOOK, "buy", 100)
@@ -231,7 +232,8 @@ class PureTests(unittest.TestCase):
             with self.subTest(contract=c):
                 self.assertFalse(select(c=c))
         self.assertEqual(select(c=replace(CARRY_CONTRACT, ends_at=bot.RACE_END - 21600)), [SYMBOL])
-        for b in (replace(CARRY_BOOK, ask=0.939, bid=0.938),
+        self.assertEqual(select(b=replace(CARRY_BOOK, ask=0.960, bid=0.959)), [SYMBOL])
+        for b in (replace(CARRY_BOOK, ask=0.959, bid=0.958),
                   replace(CARRY_BOOK, ask=0.9995), replace(CARRY_BOOK, bid=0.919),
                   replace(CARRY_BOOK, bid=0.98), replace(CARRY_BOOK, ask_qty=49)):
             with self.subTest(book=b):
@@ -241,16 +243,37 @@ class PureTests(unittest.TestCase):
             self.assertFalse(select())
         self.assertFalse(bot.select_carry_contracts({SYMBOL: CARRY_CONTRACT}, {SYMBOL: INSTRUMENT}, {}, NOW))
 
-    def test_carry_selection_max_sixteen_events(self):
+    def test_carry_selection_max_twenty_eight_events(self):
+        self.assertEqual(bot.CARRY_MAX_PICKS, 28)
         contracts = {f"EVENT_{i}_{'YES' if i % 2 else 'NO'}.POLYMARKET":
                      replace(CARRY_CONTRACT, symbol=f"EVENT_{i}_{'YES' if i % 2 else 'NO'}.POLYMARKET",
-                             token=str(i), event=str(i), volume=5000 + i) for i in range(20)}
+                             token=str(i), event=str(i), volume=5000 + i) for i in range(32)}
         instruments = {s: {**INSTRUMENT, "symbol": s} for s in contracts}
         picks = bot.select_carry_contracts(contracts, instruments,
                                            {c.token: CARRY_BOOK for c in contracts.values()}, NOW)
-        self.assertEqual(len(picks), 16)
-        self.assertEqual(picks[0], "EVENT_19_YES.POLYMARKET")
+        self.assertEqual(len(picks), 28)
+        self.assertEqual(picks[0], "EVENT_31_YES.POLYMARKET")
         self.assertEqual(picks[-1], "EVENT_4_NO.POLYMARKET")
+
+    def test_carry_twelve_hour_stability_rejects_range_and_recovered_dip(self):
+        self.assertEqual(bot.CARRY_STABILITY_SEC, 12 * 3600)
+        self.assertEqual(bot.CARRY_MAX_12H_RANGE, 0.030)
+        book = replace(CARRY_BOOK, bid=0.984, ask=0.986)
+        # These samples predate the six-hour crash window, isolating the new gates.
+        cases = (([[NOW - 8 * 3600, 0.960], [NOW - 7 * 3600, 0.999]], True),
+                 ([[NOW - 8 * 3600, 0.950], [NOW - 7 * 3600, 0.951]], True),
+                 ([[NOW - 8 * 3600, 0.975], [NOW - 7 * 3600, 0.990]], False),
+                 ([], False))
+        for history, expected in cases:
+            with self.subTest(history=history):
+                self.assertEqual(bot.carry_falling(history, book, NOW), expected)
+
+    def test_carry_twelve_hour_stability_window_and_strict_dip_boundary(self):
+        low = CARRY_BOOK.mid - bot.CARRY_MAX_12H_RANGE
+        self.assertFalse(bot.carry_falling([[NOW - 43200, low]], CARRY_BOOK, NOW))
+        self.assertTrue(bot.carry_falling([[NOW - 43200, low - 0.000001]], CARRY_BOOK, NOW))
+        self.assertTrue(bot.carry_falling([[NOW, low - 0.000001]], CARRY_BOOK, NOW))
+        self.assertFalse(bot.carry_falling([[NOW - 43201, 0.1], [NOW + 1, 0.1]], CARRY_BOOK, NOW))
 
 
 class StateTests(unittest.TestCase):
@@ -537,13 +560,13 @@ class StateTests(unittest.TestCase):
         tight = replace(CARRY_BOOK, bid=0.984, ask=0.985)
         self.assertEqual(self.run_books({"123": CARRY_BOOK, "456": tight}), "hold")
         self.assertFalse(self.api.orders)
-        self.api.position_items[0].update(qty="955", avg_cost="0.999")
+        self.api.position_items[0].update(qty="995", avg_cost="0.999")
         self.assertEqual(self.run_books({"123": CARRY_BOOK, "456": CARRY_BOOK}), "hold")
         self.assertFalse(self.api.orders)
 
-    def test_carry_deploys_up_to_95_percent_without_exceeding_risk_caps(self):
+    def test_carry_deploys_up_to_99_percent_without_exceeding_risk_caps(self):
         self.no_floor()
-        self.assertEqual(bot.CARRY_TOTAL_CAP, 0.95)
+        self.assertEqual(bot.CARRY_TOTAL_CAP, 0.99)
         self.assertEqual(bot.CARRY_TAIL_BUDGET, 0.006)
         equity = Decimal("100000")
         deployed = Decimal("0")
@@ -563,22 +586,22 @@ class StateTests(unittest.TestCase):
                 notional = Decimal(order["qty"]) * Decimal(order["limit_price"])
                 self.assertLessEqual(notional, equity * Decimal("0.10"))
                 deployed += notional
-                self.assertLessEqual(deployed, equity * Decimal("0.95"))
+                self.assertLessEqual(deployed, equity * Decimal("0.99"))
                 self.assertLessEqual(deployed / equity * Decimal("0.001"), Decimal("0.006"))
                 # Confirm fills only in the fake venue before releasing its open-order block.
                 order.update(status="filled", filled_qty=order["qty"])
                 self.hold_position(order["symbol"], qty=order["qty"], cost=order["limit_price"])
                 cash = str(equity - deployed)
                 self.api.account.update(cash=cash, buying_power=cash)
-        self.assertLess(equity * Decimal("0.95") - deployed, Decimal("0.01"))
+        self.assertLess(equity * Decimal("0.99") - deployed, Decimal("0.01"))
         self.assertEqual(self.run_books(books), "hold")
         self.assertEqual(len(self.api.orders), 10)
 
     def test_carry_budget_preserves_each_tier_cap_and_top_up_headroom(self):
         self.assertEqual((bot.CARRY_TIER1_CAP, bot.CARRY_TIER2_CAP, bot.CARRY_TIER3_CAP),
-                         (0.10, 0.05, 0.02))
+                         (0.10, 0.07, 0.025))
         equity = 100000
-        for ask, cap in ((0.999, 0.10), (0.990, 0.05), (0.940, 0.02)):
+        for ask, cap in ((0.999, 0.10), (0.990, 0.07), (0.960, 0.025)):
             with self.subTest(ask=ask):
                 book = replace(CARRY_BOOK, bid=ask - 0.001, ask=ask)
                 self.add_candidate(book=book)
@@ -596,17 +619,18 @@ class StateTests(unittest.TestCase):
     def test_carry_tail_budget_partially_limits_new_weight(self):
         self.no_floor()
         self.api.account.update(equity="100000", cash="100000", buying_power="100000")
-        entry = replace(CARRY_BOOK, bid=0.939, ask=0.940)
+        entry = replace(CARRY_BOOK, bid=0.959, ask=0.960)
         self.add_candidate(book=entry)
         old = "OLDER_NO.POLYMARKET"
-        self.add_candidate(old, event="old", token="456", book=entry)
+        low = replace(CARRY_BOOK, bid=0.939, ask=0.940)
+        self.add_candidate(old, event="old", token="456", book=low)
         self.hold_position(old, qty="10000", cost="0.94")
         self.store.data["last_order"] = {old: NOW}
-        self.assertEqual(self.run_books({"123": entry, "456": entry}), "carry_buy")
+        self.assertEqual(self.run_books({"123": entry, "456": low}), "carry_buy")
         order = self.api.orders[0]
         added = float(order["qty"]) * float(order["limit_price"])
         tail_used = 9400 / 100000 * 0.06
-        self.assertLessEqual(added, 100000 * (bot.CARRY_TAIL_BUDGET - tail_used) / 0.06 + 1e-9)
+        self.assertLessEqual(added, 100000 * (bot.CARRY_TAIL_BUDGET - tail_used) / 0.04 + 1e-9)
         self.assertGreaterEqual(added, bot.CARRY_MIN_ORDER_USD)
 
     def test_carry_no_micro_fills_even_when_displayed_notional_passes(self):
@@ -647,6 +671,84 @@ class StateTests(unittest.TestCase):
         self.assertEqual(len(self.api.orders), 1)
         self.assertEqual(self.api.orders[0]["side"], "sell")
         self.assertLessEqual(float(self.api.orders[0]["qty"]), 100)
+
+    def test_carry_stop_blocks_same_symbol_and_event_after_restart_and_closure(self):
+        self.no_floor()
+        self.add_candidate()
+        self.hold_position()
+        self.assertEqual(self.cycle(replace(CARRY_BOOK, bid=0.960, ask=0.961)), "order_attempt")
+        self.assertEqual(self.store.data["stopped_carry_events"], {"event-a": NOW})
+        self.assertEqual(json.loads(self.store.path.read_text())["stopped_carry_events"], {"event-a": NOW})
+        self.api.orders[0].update(status="filled", filled_qty=self.api.orders[0]["qty"])
+        self.api.position_items.clear()
+        self.add_candidate()  # Calm recovered prices must not mask the persistent event block.
+        no = "EXAMPLE_NO.POLYMARKET"
+        other = "UNRELATED_YES.POLYMARKET"
+        self.add_candidate(no, token="456")
+        self.add_candidate(other, event="unrelated", token="789")
+        self.store.data.update(carry_highs={}, last_order={})
+        self.store.save()
+        self.store.lock.close()
+        self.store = bot.Store(self.store.path)
+        previous = self.runner
+        self.runner = bot.Bot(self.api, self.store, "1234abcd", contracts=previous.contracts,
+                              instruments=previous.instruments, carry_picks=[SYMBOL, no],
+                              next_discovery=NOW + 10000)
+        books = {"123": CARRY_BOOK, "456": CARRY_BOOK, "789": CARRY_BOOK}
+        for symbol in (SYMBOL, no):
+            with self.subTest(symbol=symbol):
+                self.assertEqual(self.runner.buy_budget(symbol, "carry", {}, {}, books, 1000, 1000, NOW), 0.0)
+        self.assertGreater(self.runner.buy_budget(other, "carry", {}, {}, books, 1000, 1000, NOW), 0)
+        self.assertEqual(self.run_books(books), "hold")
+        self.assertNotIn(SYMBOL, self.store.data["pos_engine"])
+        self.assertEqual(self.store.data["stopped_carry_events"], {"event-a": NOW})
+        self.assertEqual(len(self.api.orders), 1)
+
+    def test_carry_stop_timeout_is_durable_before_post_and_reconciles_once(self):
+        self.no_floor()
+        self.add_candidate()
+        self.hold_position()
+        self.api.timeout_after_accept = True
+        original = self.api.call
+        def call(path, method="GET", payload=None):
+            if method == "POST":
+                durable = json.loads(self.store.path.read_text())
+                self.assertEqual(durable["pending"]["reason"], "carry_stop")
+                self.assertEqual(durable["stopped_carry_events"], {"event-a": NOW})
+            return original(path, method, payload)
+        with patch.object(self.api, "call", side_effect=call):
+            self.assertEqual(self.cycle(replace(CARRY_BOOK, bid=0.960, ask=0.961)), "pending_order")
+        self.assertEqual(self.store.data["pending"]["reason"], "carry_stop")
+        self.store.lock.close()
+        self.store = bot.Store(self.store.path)
+        self.runner = bot.Bot(self.api, self.store, "1234abcd")
+        self.assertEqual(self.cycle(), "reconciled")
+        self.assertNotIn("pending", self.store.data)
+        self.assertEqual(json.loads(self.store.path.read_text())["stopped_carry_events"], {"event-a": NOW})
+        self.assertEqual(sum(m == "POST" for _, m, _ in self.api.calls), 1)
+
+    def test_carry_stop_refusal_keeps_event_block_but_does_not_block_sell_retry(self):
+        self.no_floor()
+        self.add_candidate()
+        self.hold_position()
+        self.api.refuse = True
+        dropped = replace(CARRY_BOOK, bid=0.960, ask=0.961)
+        self.assertEqual(self.cycle(dropped), "order_attempt")
+        self.assertNotIn("pending", self.store.data)
+        self.assertEqual(self.store.data["stopped_carry_events"], {"event-a": NOW})
+        self.api.refuse = False
+        self.store.data["last_order"].clear()
+        self.assertEqual(self.cycle(dropped), "order_attempt")
+        self.assertEqual(len(self.api.orders), 1)
+        self.assertEqual(self.api.orders[0]["side"], "sell")
+        self.assertEqual(self.store.data["stopped_carry_events"], {"event-a": NOW})
+
+    def test_noncarry_exit_does_not_stop_carry_event(self):
+        self.no_floor()
+        self.hold_position(qty="10", cost="0.5", engine="mr")
+        self.assertEqual(self.cycle(replace(BOOK, bid=0.399, ask=0.401)), "order_attempt")
+        self.assertEqual(self.api.orders[0]["side"], "sell")
+        self.assertFalse(self.store.data.get("stopped_carry_events"))
 
     def test_carry_stop_uses_named_multiplier_at_boundary(self):
         self.assertEqual(bot.CARRY_STOP_MULT, 0.80)
@@ -696,14 +798,52 @@ class StateTests(unittest.TestCase):
     def test_carry_six_hour_crash_filter_blocks_falling_knife(self):
         self.no_floor()
         self.api.account.update(equity="100000", cash="100000", buying_power="100000")
-        entry = replace(CARRY_BOOK, bid=0.949, ask=0.950)
+        entry = replace(CARRY_BOOK, bid=0.969, ask=0.970)
         self.add_candidate(book=entry)
-        self.store.data["history"][SYMBOL] = [*points(entry.mid), [NOW - 3600, 0.98]]
+        self.store.data["history"][SYMBOL] = [*points(entry.mid), [NOW - 3600, 0.998]]
         self.assertEqual(self.cycle(entry), "hold")
         self.assertFalse(self.api.orders)
         self.store.data["carry_highs"][SYMBOL] = []  # Separate window: only an older high was observed.
-        self.store.data["history"][SYMBOL] = [*points(entry.mid), [NOW - 21601, 0.98]]
+        self.store.data["history"][SYMBOL] = [*points(entry.mid), [NOW - 21601, 0.998]]
         self.assertEqual(self.cycle(entry), "carry_buy")  # An older fall is outside the six-hour gate.
+
+    def test_stability_gates_carry_and_near_floor_budgets_and_replays(self):
+        self.add_candidate()
+        calm = points(CARRY_BOOK.mid)
+        unstable = [*calm, [NOW - 8 * 3600, 0.960]]
+        books = {"123": CARRY_BOOK}
+        for engine, reason, budget in (("carry", "carry", 100), ("floor", "participation", 2.5)):
+            with self.subTest(engine=engine), patch.object(bot, "fetch_books", return_value=books):
+                order = bot.size_order(INSTRUMENT, CARRY_BOOK, "buy", budget)
+                order["client_order_id"] = "mf1.1234abcd.100"
+                pending = {"payload": order, "created": NOW, "reason": reason, "attempted": True}
+                self.store.data["history"][SYMBOL] = calm
+                self.assertGreater(self.runner.buy_budget(SYMBOL, engine, {}, {}, books, 1000, 1000, NOW), 0)
+                self.assertTrue(self.runner.safe_to_replay(pending))
+                self.store.data["history"][SYMBOL] = unstable
+                self.assertEqual(self.runner.buy_budget(SYMBOL, engine, {}, {}, books, 1000, 1000, NOW), 0.0)
+                self.assertFalse(self.runner.safe_to_replay(pending))
+
+    def test_stopped_event_blocks_pending_carry_buy_replay_after_restart(self):
+        self.add_candidate()
+        order = bot.size_order(INSTRUMENT, CARRY_BOOK, "buy", 100)
+        order["client_order_id"] = "mf1.1234abcd.100"
+        self.store.data.update(pending={"payload": order, "created": NOW, "reason": "carry", "attempted": True},
+                               contracts={SYMBOL: bot.asdict(CARRY_CONTRACT)},
+                               stopped_carry_events={"event-a": NOW - 600})
+        self.store.save()
+        self.store.lock.close()
+        self.store = bot.Store(self.store.path)
+        self.runner = bot.Bot(self.api, self.store, "1234abcd")
+        self.assertEqual(self.cycle(CARRY_BOOK), "reconciled")
+        self.assertIn("pending", self.store.data)  # Ambiguous POST remains quarantined, never replayed.
+        self.assertFalse(self.api.orders)
+        self.assertEqual(self.store.data["stopped_carry_events"], {"event-a": NOW - 600})
+        self.store.data["pending"]["attempted"] = False
+        self.assertEqual(self.cycle(CARRY_BOOK), "reconciled")
+        self.assertNotIn("pending", self.store.data)  # Provably unsent intent can be discarded.
+        self.assertEqual(json.loads(self.store.path.read_text())["stopped_carry_events"], {"event-a": NOW - 600})
+        self.assertFalse(any(m == "POST" for _, m, _ in self.api.calls))
 
     def test_carry_explicit_no_symbol_and_outside_fills_pause(self):
         self.no_floor()
@@ -763,7 +903,7 @@ class StateTests(unittest.TestCase):
                 patch.object(bot, "fetch_books", side_effect=fetch):
             self.runner.discover([held])
         self.assertIn(explicit, find.call_args.args[0])
-        self.assertEqual(len(self.runner.carry_picks), 16)
+        self.assertEqual(len(self.runner.carry_picks), 28)
         self.assertEqual(len(self.runner.picks), 8)
         self.assertTrue(all(s.endswith("_NO.POLYMARKET") for s in self.runner.picks))
 
@@ -912,6 +1052,27 @@ class StateTests(unittest.TestCase):
         self.runner.store = self.store
         self.assertEqual(self.cycle(fallen), "hold")
         self.assertFalse(self.api.orders)
+
+    def test_carry_intrabucket_dip_survives_twelve_hours_and_restart(self):
+        self.no_floor()
+        self.add_candidate()
+        dip = [NOW - 30, 0.960]
+        self.store.data["history"][SYMBOL].append(dip)
+        self.assertEqual(self.cycle(CARRY_BOOK), "hold")
+        self.assertNotIn(dip, self.store.data["history"][SYMBOL])
+        self.assertIn(dip, self.store.data["carry_highs"][SYMBOL])
+        self.store.lock.close()
+        self.store = bot.Store(self.store.path)
+        self.runner.store = self.store
+        later = NOW + 12 * 3600 - 30
+        self.runner.next_discovery = later + 10000
+        with patch.object(bot.time, "time", return_value=later), patch.object(bot, "fetch_history", return_value=[]):
+            self.assertEqual(self.cycle(replace(CARRY_BOOK, observed=later)), "hold")
+        self.assertIn(dip, self.store.data["carry_highs"][SYMBOL])
+        self.assertFalse(self.api.orders)
+        with patch.object(bot.time, "time", return_value=later + 1), patch.object(bot, "fetch_history", return_value=[]):
+            self.assertEqual(self.cycle(replace(CARRY_BOOK, observed=later + 1)), "carry_buy")
+        self.assertNotIn(dip, self.store.data["carry_highs"][SYMBOL])
 
     def test_carry_executable_limit_also_clears_price_and_yield_floor(self):
         self.no_floor()

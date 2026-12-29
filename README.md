@@ -28,21 +28,24 @@ These are supplied evaluation claims, not guaranteed future or live outcomes.
 
 ## Resolution-carry engine
 
-- Select up to 16 carry contracts, considering both YES and NO, one per event.
+- Select up to 28 carry contracts, considering both YES and NO, one per event.
   Match exact predicted.gg symbols to Gamma token IDs and require active,
   tradable, open binary instruments with unit multiplier. Skip disputed/proposed,
   frozen, close-only, unavailable or unmapped instruments.
-- Require ask 0.940–0.999, bid >= 0.920, spread <= 0.015 and <= 2% of midpoint,
+- Require ask 0.960–0.999, bid >= 0.920, spread <= 0.015 and <= 2% of midpoint,
   public 24-hour volume >= $5,000, and displayed ask notional >= $50. The actual
   sized buy must also be >= $50 after all depth, rounding and risk limits.
 - Require `(1 - ask - fee(ask)) / (ask + fee(ask)) >= 0.0008` and
   `now + 1800 seconds < ends <= RACE_END - 6 hours`. The latest eligible
   scheduled end is January 2, 2027, 17:47 UTC. Skip a midpoint more than 0.025
   below its maximum over the last six hours; do not invent missing observations.
-  Preserve observed intrabucket highs separately from MR's bucket-close history.
+  Also require the observed 12-hour price range <= 0.030 and its minimum no more
+  than 0.030 below current midpoint. Preserve intrabucket highs and dips for 12
+  hours separately from MR's bucket-close history. Both gates also apply to
+  near-certainty floor probes and pending-buy replays.
   Recheck carry price and yield at the executable limit, not just at the ask.
-- Per-contract equity caps: 10% at ask >= 0.996, 5% at ask >= 0.985 but < 0.996,
-  and 2% at ask >= 0.940 but < 0.985. Total carry cap is 95%. Enforce the tail
+- Per-contract equity caps: 10% at ask >= 0.996, 7% at ask >= 0.985 but < 0.996,
+  and 2.5% at ask >= 0.960 but < 0.985. Total carry cap is 99%. Enforce the tail
   budget `sum(weight * max(0.001, 1 - avg_cost)) <= 0.006`; additional equity
   weight is bounded by remaining budget divided by `max(0.001, 1 - ask)`.
   Top-ups of the same carry symbol are allowed only with at least $50 headroom
@@ -50,6 +53,10 @@ These are supplied evaluation claims, not guaranteed future or live outcomes.
 - Hold to resolution unless `bid <= cost - max(0.03, 0.80 * (1 - cost))`, or
   `cost >= 0.985 and bid < 0.92`. Carry has no 24-hour age exit or scheduled-end
   exit. Resolution timing, tail losses and executable bids remain uncertain.
+- Stop sells use reason `carry_stop`. Persist the event ID and timestamp in
+  `stopped_carry_events` before sending; block all carry re-entry and top-ups for
+  that event for the remaining race. The block survives restarts, reconciliation,
+  partial fills, refusals and position closure; it does not block carry sell retries.
 
 ## Mean-reversion engine
 
@@ -148,8 +155,9 @@ at the deadline. A later end date cannot prevent an early resolution or news sho
 
 Every order is tagged `mf1.<commit8>.<n>`. The sequence is a persisted monotonic
 counter seeded by the nanosecond clock, saved before submission. State also holds
-account/venue identity, engine labels, fill IDs/cursor, history, cooldowns, and an exact pending
-order body, but no credentials. Keep the state and use one process per account;
+account/venue identity, engine labels, stopped carry events, fill IDs/cursor,
+history, cooldowns, and an exact pending order body, but no credentials.
+Keep the state and use one process per account;
 do not delete or share it. A directory-level lock prevents concurrent processes
 using that state directory. Account/venue mismatches fail closed.
 
