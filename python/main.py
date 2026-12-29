@@ -43,8 +43,9 @@ CARRY_MAX_REL_SPREAD = 0.02
 CARRY_TIER1_CAP = 0.10
 CARRY_TIER2_CAP = 0.05
 CARRY_TIER3_CAP = 0.02
-CARRY_TOTAL_CAP = 0.80
+CARRY_TOTAL_CAP = 0.95
 CARRY_TAIL_BUDGET = 0.006
+CARRY_STOP_MULT = 0.80
 CARRY_MIN_ORDER_USD = 50.0
 CARRY_CRASH_DROP = 0.025
 CARRY_RES_BUFFER_BEFORE_END = 6 * 3600
@@ -562,7 +563,7 @@ class Bot:
         cost = number(pos.get("avg_cost"))
         engine = self.data.get("pos_engine", {}).get(symbol)
         if engine == "carry":
-            return cost > 0 and (book.bid <= cost - max(0.03, 0.50 * (1.0 - cost))
+            return cost > 0 and (book.bid <= cost - max(0.03, CARRY_STOP_MULT * (1.0 - cost))
                                  or (cost >= 0.985 and book.bid < 0.92))
         actual_opened = timestamp(pos.get("opened_at"))
         floor_open = self.data.get("floor_positions", {}).get(symbol)

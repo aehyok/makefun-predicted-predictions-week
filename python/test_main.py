@@ -537,9 +537,61 @@ class StateTests(unittest.TestCase):
         tight = replace(CARRY_BOOK, bid=0.984, ask=0.985)
         self.assertEqual(self.run_books({"123": CARRY_BOOK, "456": tight}), "hold")
         self.assertFalse(self.api.orders)
-        self.api.position_items[0].update(qty="805", avg_cost="0.999")
+        self.api.position_items[0].update(qty="955", avg_cost="0.999")
         self.assertEqual(self.run_books({"123": CARRY_BOOK, "456": CARRY_BOOK}), "hold")
         self.assertFalse(self.api.orders)
+
+    def test_carry_deploys_up_to_95_percent_without_exceeding_risk_caps(self):
+        self.no_floor()
+        self.assertEqual(bot.CARRY_TOTAL_CAP, 0.95)
+        self.assertEqual(bot.CARRY_TAIL_BUDGET, 0.006)
+        equity = Decimal("100000")
+        deployed = Decimal("0")
+        self.api.account.update(equity=str(equity), cash=str(equity), buying_power=str(equity))
+        deep = replace(CARRY_BOOK, ask_qty=1000000)
+        books = {}
+        for i in range(11):
+            symbol = f"CARRY_{i}_YES.POLYMARKET"
+            token = str(1000 + i)
+            self.add_candidate(symbol, event=f"carry-{i}", token=token, book=deep)
+            books[token] = deep
+        for i in range(10):
+            with self.subTest(entry=i):
+                self.assertEqual(self.run_books(books), "carry_buy")
+                self.assertEqual(len(self.api.orders), i + 1)
+                order = self.api.orders[-1]
+                notional = Decimal(order["qty"]) * Decimal(order["limit_price"])
+                self.assertLessEqual(notional, equity * Decimal("0.10"))
+                deployed += notional
+                self.assertLessEqual(deployed, equity * Decimal("0.95"))
+                self.assertLessEqual(deployed / equity * Decimal("0.001"), Decimal("0.006"))
+                # Confirm fills only in the fake venue before releasing its open-order block.
+                order.update(status="filled", filled_qty=order["qty"])
+                self.hold_position(order["symbol"], qty=order["qty"], cost=order["limit_price"])
+                cash = str(equity - deployed)
+                self.api.account.update(cash=cash, buying_power=cash)
+        self.assertLess(equity * Decimal("0.95") - deployed, Decimal("0.01"))
+        self.assertEqual(self.run_books(books), "hold")
+        self.assertEqual(len(self.api.orders), 10)
+
+    def test_carry_budget_preserves_each_tier_cap_and_top_up_headroom(self):
+        self.assertEqual((bot.CARRY_TIER1_CAP, bot.CARRY_TIER2_CAP, bot.CARRY_TIER3_CAP),
+                         (0.10, 0.05, 0.02))
+        equity = 100000
+        for ask, cap in ((0.999, 0.10), (0.990, 0.05), (0.940, 0.02)):
+            with self.subTest(ask=ask):
+                book = replace(CARRY_BOOK, bid=ask - 0.001, ask=ask)
+                self.add_candidate(book=book)
+                books = {"123": book}
+                budget = self.runner.buy_budget(SYMBOL, "carry", {}, {}, books, equity, equity, NOW)
+                self.assertAlmostEqual(budget, equity * cap)
+                self.assertLessEqual(budget / equity * (1 - ask), bot.CARRY_TAIL_BUDGET)
+                position = self.hold_position(cost=str(ask))
+                positions = {SYMBOL: position}
+                for current, expected in ((equity * cap - 60, 60), (equity * cap, 0)):
+                    position["qty"] = str(current / ask)
+                    self.assertAlmostEqual(self.runner.buy_budget(
+                        SYMBOL, "carry", positions, {SYMBOL: current}, books, equity, equity, NOW), expected)
 
     def test_carry_tail_budget_partially_limits_new_weight(self):
         self.no_floor()
@@ -595,6 +647,51 @@ class StateTests(unittest.TestCase):
         self.assertEqual(len(self.api.orders), 1)
         self.assertEqual(self.api.orders[0]["side"], "sell")
         self.assertLessEqual(float(self.api.orders[0]["qty"]), 100)
+
+    def test_carry_stop_uses_named_multiplier_at_boundary(self):
+        self.assertEqual(bot.CARRY_STOP_MULT, 0.80)
+        position = self.hold_position()
+        signal = bot.compute_signal(points(), BOOK, NOW)
+        for cost in (0.94, 0.95, 0.96):
+            position["avg_cost"] = str(cost)
+            threshold = cost - max(0.03, 0.80 * (1.0 - cost))
+            for bid, expected in ((threshold + 0.000001, False),
+                                  (threshold, True), (threshold - 0.000001, True)):
+                with self.subTest(cost=cost, bid=bid):
+                    book = replace(CARRY_BOOK, bid=bid, ask=bid + 0.001)
+                    self.assertEqual(self.runner.exit_due(
+                        SYMBOL, position, CARRY_CONTRACT, book, signal, NOW), expected)
+        position["avg_cost"] = "0.94"
+        with patch.object(bot, "CARRY_STOP_MULT", 0.60):
+            book = replace(CARRY_BOOK, bid=0.901, ask=0.902)
+            self.assertTrue(self.runner.exit_due(SYMBOL, position, CARRY_CONTRACT, book, signal, NOW))
+
+    def test_carry_stop_preserves_three_cent_minimum_floor(self):
+        position = self.hold_position()
+        signal = bot.compute_signal(points(), BOOK, NOW)
+        for cost in (0.97, 0.985, 0.999):
+            position["avg_cost"] = str(cost)
+            threshold = cost - 0.03
+            for bid, expected in ((threshold + 0.000001, False),
+                                  (threshold, True), (threshold - 0.000001, True)):
+                with self.subTest(cost=cost, bid=bid):
+                    book = replace(CARRY_BOOK, bid=bid, ask=bid + 0.001)
+                    self.assertEqual(self.runner.exit_due(
+                        SYMBOL, position, CARRY_CONTRACT, book, signal, NOW), expected)
+
+    def test_carry_hard_crash_guard_preserves_strict_boundaries(self):
+        position = self.hold_position()
+        signal = bot.compute_signal(points(), BOOK, NOW)
+        # Widen only the test's ordinary stop to isolate the otherwise-shadowed crash guard.
+        with patch.object(bot, "CARRY_STOP_MULT", 100.0):
+            for cost, bid, expected in ((0.9849, 0.919, False), (0.985, 0.920, False),
+                                        (0.985, 0.919, True), (0.999, 0.920, False),
+                                        (0.999, 0.919, True)):
+                with self.subTest(cost=cost, bid=bid):
+                    position["avg_cost"] = str(cost)
+                    book = replace(CARRY_BOOK, bid=bid, ask=bid + 0.001)
+                    self.assertEqual(self.runner.exit_due(
+                        SYMBOL, position, CARRY_CONTRACT, book, signal, NOW), expected)
 
     def test_carry_six_hour_crash_filter_blocks_falling_knife(self):
         self.no_floor()

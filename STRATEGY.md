@@ -55,7 +55,7 @@ Per-symbol equity caps, evaluated at the entry ask:
 | 0.985–<0.996 | 5% |
 | 0.940–<0.985 | 2% |
 
-Aggregate carry exposure <= 80% of equity. With weights expressed as equity
+Aggregate carry exposure <= 95% of equity. With weights expressed as equity
 fractions, enforce:
 
 ```text
@@ -63,7 +63,7 @@ tail_used = sum(carry_weight * max(0.001, 1 - avg_cost))
 tail_remaining = 0.006 - tail_used
 target_weight = min(tier_cap, tail_remaining / max(0.001, 1 - ask))
 add_budget = min(equity * target_weight - current_symbol_value,
-                 equity * 0.80 - carry_exposure, cash * 0.95, equity * 0.249)
+                 equity * 0.95 - carry_exposure, cash * 0.95, equity * 0.249)
 ```
 
 Every add also respects tier headroom, total carry headroom, available cash,
@@ -75,7 +75,7 @@ headroom and >= $50 actual sized notional; no tiny top-up bypass.
 Hold to resolution unless either condition fires:
 
 ```text
-bid <= cost - max(0.03, 0.5 * (1 - cost))
+bid <= cost - max(0.03, 0.80 * (1 - cost))
 cost >= 0.985 and bid < 0.92
 ```
 

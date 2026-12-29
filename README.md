@@ -42,12 +42,12 @@ These are supplied evaluation claims, not guaranteed future or live outcomes.
   Preserve observed intrabucket highs separately from MR's bucket-close history.
   Recheck carry price and yield at the executable limit, not just at the ask.
 - Per-contract equity caps: 10% at ask >= 0.996, 5% at ask >= 0.985 but < 0.996,
-  and 2% at ask >= 0.940 but < 0.985. Total carry cap is 80%. Enforce the tail
+  and 2% at ask >= 0.940 but < 0.985. Total carry cap is 95%. Enforce the tail
   budget `sum(weight * max(0.001, 1 - avg_cost)) <= 0.006`; additional equity
   weight is bounded by remaining budget divided by `max(0.001, 1 - ask)`.
   Top-ups of the same carry symbol are allowed only with at least $50 headroom
   and every other entry gate satisfied.
-- Hold to resolution unless `bid <= cost - max(0.03, 0.5 * (1 - cost))`, or
+- Hold to resolution unless `bid <= cost - max(0.03, 0.80 * (1 - cost))`, or
   `cost >= 0.985 and bid < 0.92`. Carry has no 24-hour age exit or scheduled-end
   exit. Resolution timing, tail losses and executable bids remain uncertain.
 
