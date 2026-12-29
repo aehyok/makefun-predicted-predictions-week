@@ -37,7 +37,7 @@ side of the same event.
 - `spread <= 0.015` and `spread <= 0.02 * mid`.
 - Public 24-hour volume >= $5,000; displayed ask notional >= $50.
 - Actual sized order notional >= $50 after depth, quantity rounding and caps.
-- Net settlement yield `(1 - ask - f(ask)) / (ask + f(ask)) >= 0.0008`.
+- Net settlement yield `(1 - ask - f(ask)) / (ask + f(ask)) >= 0.0015` (15 bps).
 - `now + 1800 seconds < ends <= RACE_END - 6 hours`; the last eligible
   scheduled end is `2027-01-02T17:47:00Z`.
 - Skip if `mid < max_mid_over_last_6h - 0.025`. Use real observations for

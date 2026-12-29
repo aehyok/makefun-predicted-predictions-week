@@ -27,7 +27,8 @@ INSTRUMENT = {"symbol": SYMBOL, "asset_class": "prediction", "instrument_type": 
               "qty_increment": "0.01", "min_qty": "1", "quote_currency": "USD"}
 BOOK = bot.Book(0.499, 0.501, 10000, 10000, 0.001, NOW)
 CONTRACT = bot.Contract(SYMBOL, "123", 100000, bot.RACE_END + 86400, "event-a")
-CARRY_BOOK = replace(BOOK, bid=0.998, ask=0.999)
+# Leave one tick of headroom so successful carry buys still clear the yield floor.
+CARRY_BOOK = replace(BOOK, bid=0.996, ask=0.997)
 CARRY_CONTRACT = replace(CONTRACT, ends_at=NOW + 86400)
 
 
@@ -183,7 +184,7 @@ class PureTests(unittest.TestCase):
                          [0.0, 0.0, 0.025, 0.025, 0.07, 0.07, 0.10, 0.10])
 
     def test_boundary_clamping_both_sides_preserves_budget_and_odd_lots(self):
-        buy = bot.size_order(INSTRUMENT, CARRY_BOOK, "buy", 100)
+        buy = bot.size_order(INSTRUMENT, replace(CARRY_BOOK, bid=0.998, ask=0.999), "buy", 100)
         self.assertEqual(Decimal(buy["limit_price"]), Decimal("0.999"))
         self.assertLessEqual(Decimal(buy["qty"]) * Decimal(buy["limit_price"]), 100)
         low = replace(BOOK, bid=0.001, ask=0.002)
@@ -221,6 +222,14 @@ class PureTests(unittest.TestCase):
                                                for s, c in contracts.items()}, instruments,
                                               {"123": BOOK, "456": BOOK, "789": replace(BOOK, bid=0.849, ask=0.851)}),
                          [other, no])
+
+    def test_carry_net_yield_floor_rejects_999_and_accepts_998(self):
+        self.assertEqual(bot.CARRY_MIN_NET_YIELD, 0.0015)
+        for ask, expected_bps, eligible in ((0.999, 9.51, False), (0.998, 19.04, True)):
+            with self.subTest(ask=ask):
+                book = replace(CARRY_BOOK, bid=ask - 0.001, ask=ask)
+                self.assertAlmostEqual(bot.carry_net_yield(ask) * 10000, expected_bps, places=2)
+                self.assertEqual(bot.carry_eligible(CARRY_CONTRACT, book, NOW), eligible)
 
     def test_carry_selection_all_eligibility_filters(self):
         def select(c=CARRY_CONTRACT, b=CARRY_BOOK, i=INSTRUMENT):
@@ -587,7 +596,8 @@ class StateTests(unittest.TestCase):
                 self.assertLessEqual(notional, equity * Decimal("0.10"))
                 deployed += notional
                 self.assertLessEqual(deployed, equity * Decimal("0.99"))
-                self.assertLessEqual(deployed / equity * Decimal("0.001"), Decimal("0.006"))
+                tail_weight = max(Decimal("0.001"), 1 - Decimal(order["limit_price"]))
+                self.assertLessEqual(deployed / equity * tail_weight, Decimal("0.006"))
                 # Confirm fills only in the fake venue before releasing its open-order block.
                 order.update(status="filled", filled_qty=order["qty"])
                 self.hold_position(order["symbol"], qty=order["qty"], cost=order["limit_price"])
@@ -601,7 +611,7 @@ class StateTests(unittest.TestCase):
         self.assertEqual((bot.CARRY_TIER1_CAP, bot.CARRY_TIER2_CAP, bot.CARRY_TIER3_CAP),
                          (0.10, 0.07, 0.025))
         equity = 100000
-        for ask, cap in ((0.999, 0.10), (0.990, 0.07), (0.960, 0.025)):
+        for ask, cap in ((0.998, 0.10), (0.990, 0.07), (0.960, 0.025)):
             with self.subTest(ask=ask):
                 book = replace(CARRY_BOOK, bid=ask - 0.001, ask=ask)
                 self.add_candidate(book=book)
@@ -968,7 +978,7 @@ class StateTests(unittest.TestCase):
         self.assertEqual(self.cycle(CARRY_BOOK), "order_attempt")
         self.assertEqual(self.store.data["pos_engine"][SYMBOL], "floor")
         order = self.api.orders[0]
-        self.assertEqual(Decimal(order["limit_price"]), Decimal("0.999"))
+        self.assertEqual(Decimal(order["limit_price"]), Decimal("0.998"))
         self.assertLessEqual(float(order["qty"]) * float(order["limit_price"]), 499 * 0.0025)
         self.assertEqual(self.store.data["floor_attempts"], 1)
 
@@ -1076,18 +1086,20 @@ class StateTests(unittest.TestCase):
 
     def test_carry_executable_limit_also_clears_price_and_yield_floor(self):
         self.no_floor()
-        self.add_candidate()
+        book = replace(CARRY_BOOK, bid=0.997, ask=0.998)
+        self.add_candidate(book=book)
         fine = {**INSTRUMENT, "price_increment": "0.0001"}
         self.runner.instruments[SYMBOL] = fine
         self.api.instruments[SYMBOL] = fine
-        order = bot.size_order(fine, CARRY_BOOK, "buy", 100)
-        self.assertEqual(Decimal(order["limit_price"]), Decimal("0.9999"))
+        self.assertTrue(bot.carry_eligible(CARRY_CONTRACT, book, NOW))
+        order = bot.size_order(fine, book, "buy", 100)
+        self.assertEqual(Decimal(order["limit_price"]), Decimal("0.999"))
         self.assertLess(bot.carry_net_yield(float(order["limit_price"])), bot.CARRY_MIN_NET_YIELD)
-        self.assertEqual(self.cycle(CARRY_BOOK), "hold")
+        self.assertEqual(self.cycle(book), "hold")
         self.assertFalse(self.api.orders)
         order["client_order_id"] = "mf1.1234abcd.100"
         pending = {"payload": order, "created": NOW, "reason": "carry", "attempted": True}
-        with patch.object(bot, "fetch_books", return_value={"123": CARRY_BOOK}):
+        with patch.object(bot, "fetch_books", return_value={"123": book}):
             self.assertFalse(self.runner.safe_to_replay(pending))
 
     def test_absent_pending_buy_cannot_precede_carry_stop_exit(self):

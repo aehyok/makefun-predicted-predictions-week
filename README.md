@@ -35,7 +35,7 @@ These are supplied evaluation claims, not guaranteed future or live outcomes.
 - Require ask 0.960–0.999, bid >= 0.920, spread <= 0.015 and <= 2% of midpoint,
   public 24-hour volume >= $5,000, and displayed ask notional >= $50. The actual
   sized buy must also be >= $50 after all depth, rounding and risk limits.
-- Require `(1 - ask - fee(ask)) / (ask + fee(ask)) >= 0.0008` and
+- Require `(1 - ask - fee(ask)) / (ask + fee(ask)) >= 0.0015` (15 bps) and
   `now + 1800 seconds < ends <= RACE_END - 6 hours`. The latest eligible
   scheduled end is January 2, 2027, 17:47 UTC. Skip a midpoint more than 0.025
   below its maximum over the last six hours; do not invent missing observations.
