@@ -33,7 +33,7 @@ side of the same event.
 
 ### Entry gates
 
-- `0.960 <= ask <= 0.999`, `bid >= 0.920`.
+- `0.985 <= ask <= 0.999`, `bid >= 0.920`.
 - `spread <= 0.015` and `spread <= 0.02 * mid`.
 - Public 24-hour volume >= $5,000; displayed ask notional >= $50.
 - Actual sized order notional >= $50 after depth, quantity rounding and caps.
@@ -56,7 +56,6 @@ Per-symbol equity caps, evaluated at the entry ask:
 | --- | --- |
 | 0.996–0.999 | 10% |
 | 0.985–<0.996 | 7% |
-| 0.960–<0.985 | 2.5% |
 
 Aggregate carry exposure <= 99% of equity. With weights expressed as equity
 fractions, enforce:

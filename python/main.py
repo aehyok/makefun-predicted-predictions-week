@@ -34,7 +34,7 @@ MAX_FLOOR_ATTEMPTS = 24
 MAX_SPREAD = 0.015
 MAX_REL_SPREAD = 0.05
 PREDICTION_FEE_RATE = 0.05
-CARRY_MIN_ASK = 0.960
+CARRY_MIN_ASK = 0.985
 CARRY_MAX_ASK = 0.999
 CARRY_MIN_BID = 0.920
 CARRY_MIN_NET_YIELD = 0.0015
@@ -267,9 +267,9 @@ def carry_net_yield(ask: float) -> float:
 
 
 def carry_tier_cap(ask: float) -> float:
-    return (CARRY_TIER1_CAP if ask >= 0.996 else
-            CARRY_TIER2_CAP if ask >= 0.985 else
-            CARRY_TIER3_CAP if ask >= CARRY_MIN_ASK else 0.0)
+    if not CARRY_MIN_ASK <= ask <= CARRY_MAX_ASK:
+        return 0.0
+    return CARRY_TIER1_CAP if ask >= 0.996 else CARRY_TIER2_CAP
 
 
 def carry_eligible(contract: Contract, book: Book, now: float) -> bool:

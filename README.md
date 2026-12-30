@@ -32,7 +32,7 @@ These are supplied evaluation claims, not guaranteed future or live outcomes.
   Match exact predicted.gg symbols to Gamma token IDs and require active,
   tradable, open binary instruments with unit multiplier. Skip disputed/proposed,
   frozen, close-only, unavailable or unmapped instruments.
-- Require ask 0.960–0.999, bid >= 0.920, spread <= 0.015 and <= 2% of midpoint,
+- Require ask 0.985–0.999, bid >= 0.920, spread <= 0.015 and <= 2% of midpoint,
   public 24-hour volume >= $5,000, and displayed ask notional >= $50. The actual
   sized buy must also be >= $50 after all depth, rounding and risk limits.
 - Require `(1 - ask - fee(ask)) / (ask + fee(ask)) >= 0.0015` (15 bps) and
@@ -44,8 +44,8 @@ These are supplied evaluation claims, not guaranteed future or live outcomes.
   hours separately from MR's bucket-close history. Both gates also apply to
   near-certainty floor probes and pending-buy replays.
   Recheck carry price and yield at the executable limit, not just at the ask.
-- Per-contract equity caps: 10% at ask >= 0.996, 7% at ask >= 0.985 but < 0.996,
-  and 2.5% at ask >= 0.960 but < 0.985. Total carry cap is 99%. Enforce the tail
+- Per-contract equity caps: 10% at ask >= 0.996 and 7% at ask >= 0.985 but < 0.996,
+  within the entry ask range. Total carry cap is 99%. Enforce the tail
   budget `sum(weight * max(0.001, 1 - avg_cost)) <= 0.006`; additional equity
   weight is bounded by remaining budget divided by `max(0.001, 1 - ask)`.
   Top-ups of the same carry symbol are allowed only with at least $50 headroom
