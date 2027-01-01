@@ -347,6 +347,48 @@ class StateTests(unittest.TestCase):
     def no_floor(self):
         self.store.data["fill_ids"] = [str(i) for i in range(bot.TARGET_FILLS)]
 
+    def test_default_disables_mr_dip_entries_but_keeps_carry_and_mr_exits(self):
+        self.assertIs(bot.ENABLE_MEAN_REVERSION, False)
+        self.no_floor()
+        dip = replace(BOOK, bid=0.454, ask=0.456)
+        self.assertTrue(bot.compute_signal(points(), dip, NOW).buy)
+        self.assertEqual(self.cycle(dip), "hold")
+        self.assertFalse(self.api.orders)
+        self.assertNotIn("pending", self.store.data)
+        self.assertNotIn(SYMBOL, self.store.data["pos_engine"])
+
+        carry = "CARRY_NO.POLYMARKET"
+        self.add_candidate(carry, event="carry-event", token="456")
+        self.assertEqual(self.run_books({"123": dip, "456": CARRY_BOOK}), "carry_buy")
+        self.assertEqual(len(self.api.orders), 1)
+        order = self.api.orders[0]
+        self.assertEqual((order["symbol"], order["side"]), (carry, "buy"))
+        self.assertEqual(self.store.data["pos_engine"][carry], "carry")
+        order.update(status="filled", filled_qty=order["qty"])
+        self.hold_position(carry, qty=order["qty"], cost=order["limit_price"])
+        self.api.account.update(cash="900", buying_power="900")
+
+        self.hold_position(qty="10", cost="0.457", engine="mr")
+        recovered = replace(BOOK, bid=0.514, ask=0.516)
+        self.assertTrue(bot.compute_signal(points(), recovered, NOW).exit)
+        self.assertEqual(self.run_books({"123": recovered, "456": CARRY_BOOK}), "order_attempt")
+        self.assertEqual(len(self.api.orders), 2)
+        self.assertEqual((self.api.orders[1]["symbol"], self.api.orders[1]["side"]), (SYMBOL, "sell"))
+        self.assertEqual(Decimal(self.api.orders[1]["qty"]), Decimal("10"))
+        self.assertEqual(self.store.data["pos_engine"][SYMBOL], "mr")
+        self.assertNotIn("floor_attempts", self.store.data)
+
+    def test_disabled_mr_still_allows_participation_fallback_on_dip(self):
+        self.assertIs(bot.ENABLE_MEAN_REVERSION, False)
+        dip = replace(BOOK, bid=0.454, ask=0.456)
+        self.assertTrue(bot.compute_signal(points(), dip, NOW).buy)
+        self.assertEqual(self.cycle(dip), "order_attempt")
+        self.assertEqual(len(self.api.orders), 1)
+        self.assertEqual(self.store.data["pos_engine"][SYMBOL], "floor")
+        self.assertEqual(self.store.data["floor_attempts"], 1)
+        order = self.api.orders[0]
+        self.assertLessEqual(Decimal(order["qty"]) * Decimal(order["limit_price"]), Decimal("2.5"))
+
     def test_sequence_is_persisted_and_clock_rollback_safe(self):
         first = self.store.next_id("1234abcd")
         self.store.lock.close()
@@ -948,6 +990,7 @@ class StateTests(unittest.TestCase):
         self.assertEqual(len(self.runner.picks), 8)
         self.assertTrue(all(s.endswith("_NO.POLYMARKET") for s in self.runner.picks))
 
+    @patch.object(bot, "ENABLE_MEAN_REVERSION", True)
     def test_two_mr_positions_allowed_alongside_carry_but_not_third(self):
         self.no_floor()
         self.add_candidate()
@@ -972,6 +1015,7 @@ class StateTests(unittest.TestCase):
         self.assertEqual(self.run_books(books), "hold")
         self.assertEqual(len(self.api.orders), 2)
 
+    @patch.object(bot, "ENABLE_MEAN_REVERSION", True)
     def test_mr_exposure_cap_and_cross_engine_event_diversification(self):
         self.no_floor()
         self.add_candidate()
@@ -1021,6 +1065,7 @@ class StateTests(unittest.TestCase):
         self.assertEqual(self.api.orders[0]["symbol"], no)
         self.assertEqual(self.store.data["pos_engine"][no], "floor")
 
+    @patch.object(bot, "ENABLE_MEAN_REVERSION", True)
     def test_existing_floor_position_blocks_second_floor_not_mr_signal(self):
         self.hold_position(qty="5", cost="0.5", engine="floor")
         self.store.data["floor_positions"] = {SYMBOL: NOW - 600}
@@ -1149,6 +1194,45 @@ class StateTests(unittest.TestCase):
         self.assertIn("pending", self.store.data)  # Ambiguous intent is quarantined, not silently replaced.
         self.assertFalse(self.api.orders)
 
+    def test_disabled_mr_buy_replay_quarantines_or_discards_after_restart(self):
+        self.assertIs(bot.ENABLE_MEAN_REVERSION, False)
+        self.no_floor()
+        dip = replace(BOOK, bid=0.454, ask=0.456)
+        self.assertTrue(bot.compute_signal(points(), dip, NOW).buy)
+        order = bot.size_order(INSTRUMENT, dip, "buy", 40)
+        order["client_order_id"] = "mf1.1234abcd.100"
+        pending = {"payload": order, "created": NOW, "reason": "mean_reversion", "attempted": True}
+        with patch.object(bot, "ENABLE_MEAN_REVERSION", True), \
+                patch.object(bot, "fetch_books", return_value={"123": dip}):
+            self.assertTrue(self.runner.safe_to_replay(pending))
+        self.store.data.update(pending=pending, contracts={SYMBOL: bot.asdict(CONTRACT)})
+        self.store.save()
+        self.store.lock.close()
+        self.store = bot.Store(self.store.path)
+        self.runner = bot.Bot(self.api, self.store, "1234abcd")
+        self.assertEqual(self.cycle(dip), "reconciled")
+        self.assertEqual(self.store.data["pending"], pending)
+        self.assertFalse(self.api.orders)
+        self.store.data["pending"]["attempted"] = False
+        self.assertEqual(self.cycle(dip), "reconciled")
+        self.assertNotIn("pending", self.store.data)
+        self.assertFalse(any(m == "POST" for _, m, _ in self.api.calls))
+
+    def test_disabled_mr_reconciles_already_accepted_buy_without_resending(self):
+        self.assertIs(bot.ENABLE_MEAN_REVERSION, False)
+        self.no_floor()
+        dip = replace(BOOK, bid=0.454, ask=0.456)
+        self.api.timeout_after_accept = True
+        with patch.object(bot, "ENABLE_MEAN_REVERSION", True):
+            self.assertEqual(self.cycle(dip), "order_attempt")
+        self.assertEqual(len(self.api.orders), 1)
+        self.assertIn("pending", self.store.data)
+        self.assertEqual(self.cycle(dip), "reconciled")
+        self.assertNotIn("pending", self.store.data)
+        self.assertEqual(self.store.data["pos_engine"][SYMBOL], "mr")
+        self.assertEqual(sum(m == "POST" for _, m, _ in self.api.calls), 1)
+
+    @patch.object(bot, "ENABLE_MEAN_REVERSION", True)
     def test_mr_replay_rechecks_fresh_signal_and_crash_bound(self):
         self.no_floor()
         dip = replace(BOOK, bid=0.454, ask=0.456)

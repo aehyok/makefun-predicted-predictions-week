@@ -34,6 +34,7 @@ MAX_FLOOR_ATTEMPTS = 24
 MAX_SPREAD = 0.015
 MAX_REL_SPREAD = 0.05
 PREDICTION_FEE_RATE = 0.05
+ENABLE_MEAN_REVERSION = False
 CARRY_MIN_ASK = 0.985
 CARRY_MAX_ASK = 0.999
 CARRY_MIN_BID = 0.920
@@ -761,7 +762,7 @@ class Bot:
                                   or carry_net_yield(float(price)) < CARRY_MIN_NET_YIELD):
             return False
         sig = compute_signal(self.data.get("history", {}).get(symbol, []), book, now)
-        if engine == "mr" and not sig.buy:
+        if engine == "mr" and (not ENABLE_MEAN_REVERSION or not sig.buy):
             return False
         if engine == "floor" and not (book.ask >= 0.99 and carry_eligible(candidate, book, now)):
             if not (sig.ready and sig.z <= 0.5 and book.mid >= sig.mean - 0.08):
@@ -916,6 +917,8 @@ class Bot:
                     return "pending_order"  # Unknown network outcome must block every new order.
 
         def enter(symbol: str, engine: str) -> bool:
+            if engine == "mr" and not ENABLE_MEAN_REVERSION:
+                return False
             if symbol not in contexts or now - number(self.data.get("last_order", {}).get(symbol)) < 600:
                 return False
             _, instrument, book, _ = contexts[symbol]
@@ -942,10 +945,11 @@ class Bot:
             for symbol in carry_symbols:
                 if enter(symbol, "carry"):
                     return "carry_buy"
-            # B: at most two independent short-horizon MR/floor holdings, separate from carry.
-            for symbol in mr_symbols:
-                if symbol in contexts and contexts[symbol][3].buy and enter(symbol, "mr"):
-                    return "order_attempt"
+            # New MR entries are disabled; existing MR exits and floor probes remain active.
+            if ENABLE_MEAN_REVERSION:
+                for symbol in mr_symbols:
+                    if symbol in contexts and contexts[symbol][3].buy and enter(symbol, "mr"):
+                        return "order_attempt"
             # Floor is a fallback, never a reason to churn the higher-fee book first.
             if floor_due and not self.data.get("floor_positions") and not any(
                     engines.get(s) == "floor" for s in positions):

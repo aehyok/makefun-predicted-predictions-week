@@ -1,10 +1,16 @@
-# Dual-Engine Fee-Aware Resolution-Carry + Fee-Aware Mean-Reversion
+# Fee-Aware Resolution Carry (New Mean-Reversion Entries Disabled)
 
 Paper-only, long-only, cash-funded binary prediction contracts; no leverage or
 crypto trading. Never change the BTC-USD bind order. Target low-variance growth
 for MPPM with gamma 10, not turnover. The implementation is exercised with fake
 trading endpoints and a public-data smoke check, not a live bot run. These checks
 do not establish profitability or qualification.
+
+`ENABLE_MEAN_REVERSION = False`: new mean-reversion (MR) entries are disabled
+based on the supplied chronological multi-split out-of-sample (OOS) evidence.
+Resolution carry is the sole active alpha engine. Existing MR positions retain
+all exit management, and the participation floor fallback remains intact.
+Discovery and MR signal/history calculations remain available for those paths.
 
 ## Fee model, clock and eligibility
 
@@ -25,7 +31,7 @@ where trading is not permitted. Use fresh two-sided books, never fabricated data
 Discovery fetches up to 120 highest-volume open YES/NO contract books across
 near-expiry and late-ending groups, plus held and explicitly requested symbols.
 
-## Engine 1: fee-aware resolution carry
+## Sole active alpha engine: fee-aware resolution carry
 
 Select up to 28 contracts, one per event. Existing same-symbol carry top-ups
 remain allowed; do not interpret the event rule as permission to add the other
@@ -90,7 +96,16 @@ top-up on any symbol of that event for the remaining race, even after recovery.
 The block survives restarts, partial fills, refusals and reconciliation; it is
 not cleared when the position closes. Carry sell retries remain permitted.
 
-## Engine 2: fee-aware mean reversion
+## Mean reversion: new entries disabled, existing exits retained
+
+The cycle skips the MR entry pass when `ENABLE_MEAN_REVERSION = False`, and
+the entry helper rejects MR buys independently. Absent pending MR buys are not
+replayed while disabled: ambiguous intents remain quarantined, while provably
+unsent intents can be discarded. Already-accepted orders still reconcile by
+exact client ID; MR sell retries and existing position exits remain permitted.
+The following universe, signal and sizing rules are retained for exits, floor
+selection and tests of explicitly enabled MR entry mechanics; they do not
+enable new MR entries under the default configuration.
 
 Select up to eight late-ending contracts, both YES and NO, one per event, ranked
 by fee-plus-spread cost. Require public 24-hour volume >= $1,000,
@@ -109,7 +124,7 @@ Let `mean` be the recent baseline, `sigma = max(population stddev, 0.005)`,
 hurdle = max(0.015,
              2 * (spread + 2 * tick) + 1.25 * (2 * 0.05 * mid * (1 - mid)),
              1.8 * sigma)
-buy only if -0.09 <= delta <= -hurdle
+MR buy only if explicitly enabled and -0.09 <= delta <= -hurdle
 reversion exit if mid - f(mid) >= mean - 0.15 * sigma
 ```
 
@@ -121,8 +136,9 @@ signals, not guaranteed stop-loss execution. Floor probes retain their separate
 Allow at most two concurrent non-carry positions across MR and floor probes.
 MR exposure cap is 30% of equity, per-symbol cap defaults to 4% (configurable
 through `MAX_POSITION_FRAC` from 0.5% to 6%), and per-event cap is 6%. Do not
-duplicate an event across engines. Carry does not itself block independent MR entries;
-carry uses its own tier and aggregate caps, not the MR 4%/6% limits.
+duplicate an event across engines. If MR is explicitly enabled, carry does not
+itself block independent MR entries; by default no new MR entries are allowed.
+Carry uses its own tier and aggregate caps, not the MR 4%/6% limits.
 
 ## Shared execution and risk
 
@@ -186,6 +202,35 @@ rule out early resolution. Unit checks are mocked; public-data smoke checks do
 not validate authenticated execution, fees, profitability or a week of uptime.
 
 ## User-provided evaluation, not independently verified
+
+### Current carry-only ablation
+
+The supplied study at
+`/workspace/makefun/opt0705-20270102-predictions/oos_run.py` covers 723 resolved
+Polymarket markets, chronological train/validation/untouched holdout splits,
+1x/2x friction, a one-hour execution delay and a six-hour settlement delay.
+It reports adverse selection on news shocks and heavy quadratic round-trip
+fees for the six-hour MR engine. Disabling only new MR entries (`carry_only`)
+improved reported mean PnL per window as follows:
+
+| Split | Windows | Baseline 1x | Carry-only 1x | Baseline 2x | Carry-only 2x |
+| --- | --- | --- | --- | --- | --- |
+| Train, October 2026 | 30 | -$228.00 | -$82.82 | -$246.74 | -$94.86 |
+| Validation, November 1–20, 2026 | 18 | -$226.28 | +$11.14 | -$186.91 | +$9.13 |
+| Holdout, November 20–December 28, 2026 | 37 | -$155.98 | +$11.60 | -$228.36 | +$2.37 |
+| Recent, December 28–31, 2026 | — | -$218.16 | +$12.30 | -$141.50 | +$10.63 |
+
+On the holdout at 1x, reported MPPM improved from -0.4024 to +0.0323,
+max drawdown from 2.17% to 0.13%, and worst PnL from -$2,165 to -$16.41;
+with a one-hour delay, mean PnL improved from -$155.90 to +$13.07.
+The fresh December 31, 2026–January 1, 2027 result reports carry-only PnL
++$296.58, MPPM +0.8583 and max drawdown 0.11% versus baseline 0.38%.
+Train carry-only mean PnL remains negative, and holdout 2x gains are small.
+These supplied results motivate disabling MR entries, not loosening carry,
+execution or risk gates. This implementation change does not rerun or
+independently verify the OOS study and does not guarantee future returns.
+
+### Earlier supplied evaluation (historical)
 
 The supplied live snapshot reports rank 479/1,215, 12 fills, equity $99,953.89,
 PnL -$46.11 and $43.99 taker fees on approximately $1,250 notional. These figures

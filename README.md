@@ -2,10 +2,12 @@
 [![rank](https://make.fun/badge/predicted-predictions-week-01/aehyok/makefun-predicted-predictions-week/rank.svg)](https://make.fun/bounty/predicted-predictions-week-01/leaderboard?utm_source=github&utm_medium=readme&utm_campaign=predicted-predictions-week-01)
 [![reward](https://make.fun/badge/predicted-predictions-week-01/aehyok/makefun-predicted-predictions-week/reward.svg)](https://make.fun/bounty/predicted-predictions-week-01?utm_source=github&utm_medium=readme&utm_campaign=predicted-predictions-week-01)
 
-# Dual-Engine Fee-Aware Resolution-Carry + Fee-Aware Mean-Reversion
+# Fee-Aware Resolution Carry (New Mean-Reversion Entries Disabled)
 
 Paper-only, cash-funded binary prediction contracts, with resolution carry as
-the low-turnover engine and selective mean reversion (MR) as the second engine.
+the sole active alpha engine. New mean-reversion (MR) entries are disabled by
+`ENABLE_MEAN_REVERSION = False` based on supplied multi-split OOS evidence.
+Existing MR position exits and the participation floor fallback remain intact.
 The objective is low-variance growth under MPPM with gamma 10, not maximum
 turnover. Unit tests exercise the implementation with fake trading endpoints;
 neither these checks nor the supplied simulations establish live profitability or qualification.
@@ -13,10 +15,21 @@ neither these checks nor the supplied simulations establish live profitability o
 ## Fee model and reported evaluation
 
 The supplied model charges taker fills `fee(p) = 0.05 * p * (1 - p)` per share;
-settlement has no exit fee. Carry therefore evaluates net settlement yield,
-while MR must clear both spread and estimated round-trip taker fees.
+settlement has no exit fee. Carry therefore evaluates net settlement yield;
+retained MR entry mechanics must clear spread and estimated round-trip taker fees
+if explicitly enabled.
 
-**User-provided results, not independently verified or rerun here:** the live
+The supplied chronological OOS study covers 723 resolved Polymarket markets
+with train, validation and untouched holdout splits, 1x/2x friction, a one-hour
+execution delay and a six-hour settlement delay. It reports adverse selection
+on news shocks and high round-trip fees in the six-hour MR engine. Disabling
+new MR entries improved holdout mean PnL from -$155.98 to +$11.60 at 1x and
+from -$228.36 to +$2.37 at 2x; holdout 1x max drawdown fell from 2.17% to 0.13%.
+Validation and recent results also improved, but train carry-only PnL remained
+negative. These are user-provided results, not independently rerun here;
+see STRATEGY.md for splits, dates and limitations. They do not guarantee returns.
+
+**Earlier user-provided results (historical), not independently verified or rerun here:** the live
 snapshot reports rank 479/1,215, 12 fills, equity $99,953.89, PnL -$46.11 and
 $43.99 in taker fees on about $1,250 notional. The supplied out-of-sample
 evaluation covers 480 seven-day races across `fair_zero_bias`, `mild_fl_bias`,
@@ -58,7 +71,14 @@ These are supplied evaluation claims, not guaranteed future or live outcomes.
   that event for the remaining race. The block survives restarts, reconciliation,
   partial fills, refusals and position closure; it does not block carry sell retries.
 
-## Mean-reversion engine
+## Mean reversion: new entries disabled
+
+The cycle and entry helper block new MR buys with `ENABLE_MEAN_REVERSION = False`.
+Absent pending MR buys cannot replay while disabled; ambiguous intents remain
+quarantined and provably unsent intents can be discarded. Already-accepted
+orders still reconcile, and existing MR exits and sell retries remain active.
+The retained universe and signal rules below support exits, floor selection
+and tests of explicitly enabled MR entry mechanics, not active MR entry alpha.
 
 - Select up to eight late-ending contracts, both YES and NO, one per event,
   ranked by fee-plus-spread cost. Require public 24-hour volume >= $1,000,
@@ -72,7 +92,8 @@ These are supplied evaluation claims, not guaranteed future or live outcomes.
   Seed from real public CLOB/data history or accumulate real local observations;
   never synthesize missing prices. Let `mean` be the baseline and
   `sigma = max(population standard deviation, 0.005)`.
-- With `delta = mid - mean`, buy only for `-0.09 <= delta <= -hurdle`, where
+- If explicitly enabled, MR buys require `-0.09 <= delta <= -hurdle`, with
+  `delta = mid - mean`, where
   `hurdle = max(0.015, 2 * (spread + 2 * tick) +
   1.25 * (2 * 0.05 * mid * (1 - mid)), 1.8 * sigma)`.
   Exit on `mid - fee(mid) >= mean - 0.15 * sigma`, bid loss from cost of
@@ -80,8 +101,8 @@ These are supplied evaluation claims, not guaranteed future or live outcomes.
   end <= race end plus one hour. Stops are sampled rules, not guaranteed fills.
 - At most two concurrent non-carry MR/floor positions; MR exposure <= 30%,
   default per-symbol cap 4% (configurable 0.5–6%), event cap 6%, and no duplicate
-  event across engines. Carry holdings do not themselves block MR entries in
-  independent events.
+  event across engines. If MR is explicitly enabled, carry holdings do not
+  themselves block MR entries in independent events; the default blocks new MR buys.
 
 ## Shared execution and participation floor
 
@@ -109,7 +130,7 @@ cumulative reserved probe purchases. Do not open another floor position while
 one exists. Choose the lowest-fee eligible contract, preferring near-certainty
 carry picks with ask >= 0.99, otherwise MR picks; apply the selected universe's
 eligibility checks and shared risk limits. Carry entry priority may displace a
-probe. The $50 minimum applies to engine-A carry buys, not engine-B floor probes
+probe. The $50 minimum applies to carry buys, not participation floor probes
 selected from that universe; probes retain the $1 buy minimum and their smaller
 budget. Reduce floor holdings after 30 minutes when executable, even if the fill
 target has since been reached. Stop opening probes at 12 fills. Persist counters,
